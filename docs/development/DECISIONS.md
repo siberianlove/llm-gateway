@@ -1,0 +1,127 @@
+# Architecture decision record index
+
+Append decisions. Never erase superseded decisions; mark them superseded and link the replacement.
+
+## ADR-001 — Single-process, in-memory coordination
+
+- Status: accepted (Phase 1)
+- Decision: one gateway process owns runtime queue, node reservations, session affinity, activity ring buffer, and dashboard state. No Redis or database.
+- Consequence: simple deployment; queued requests, affinity, and runtime counters are lost on restart. This is intentional and must be documented.
+
+## ADR-002 — Soft session affinity
+
+- Status: accepted (Phase 1)
+- Decision: remember the last successful backend per stable chat/session ID as a preference. It is not a hard pin. If busy/unhealthy or materially inferior, another eligible backend may serve the next turn.
+- Consequence: may lose KV prefix reuse on a moved turn, but avoids idling available computers. Never claim guaranteed cache residency.
+
+## ADR-003 — Virtual model IDs are routing profiles
+
+- Status: accepted (Phase 1)
+- Decision: advertise configured profile IDs (e.g. `qwen4-35b-a3b-quality`/`-balanced`/`-throughput` plus optional unsuffixed default alias) in `/v1/models`; route to configured backend deployments.
+- Consequence: clients select behavior via the normal `model` field without custom API headers.
+
+## ADR-004 — In-memory bounded global queue
+
+- Status: accepted (Phase 1)
+- Decision: accept and queue requests while no eligible backend has capacity; reject only when validation fails, queue limits are reached, deadline expires, or gateway is shutting down.
+- Consequence: long-lived client connections and timeout compatibility must be tested; no durable queue across restarts.
+
+## ADR-005 — Concurrency model: single-owner actor scheduler
+
+- Date: 2026-12-17
+- Status: accepted
+- Context: queue/reservation/session transitions must be race-free; skill forbids holding locks across upstream I/O.
+- Decision: one scheduler task owns all mutable scheduling state (queue, reservations, session gate, affinity, activity ring). External code sends `SchedulerCommand`s over `tokio::sync::mpsc`; each submission carries a `oneshot::Sender` for the result/completion channel. HTTP handlers never touch scheduler state directly and never hold a lock across `.await` on network I/O.
+- Alternatives considered: `Arc<Mutex<State>>` shared state (acceptable per skill but easier to get wrong across awaits); full channel-per-stage pipelines (overkill).
+- Consequences: all state transitions serialized through one task → invariants 1-7 in `references/architecture.md` hold by construction; slight queueing latency at the scheduler mailbox, negligible for this scale.
+- Verification: Phase 4 concurrency tests (two racing dispatchers cannot reserve one slot; exactly-once release on all terminal paths).
+
+## ADR-006 — Session key extraction precedence
+
+- Date: 2026-12-17
+- Status: accepted
+- Context: skill requires a deterministic, documented session identity source; no affinity from prompt hashes; no `user` field as identity.
+- Decision: precedence (highest first): 1) `server.session_header` config value (custom header name), 2) `X-Session-ID`, 3) `X-Chat-ID`, 4) `X-Conversation-ID`, 5) `metadata.session_id` in the JSON body. First non-empty wins. Normalization: trim; max 128 chars; allowed charset `[A-Za-z0-9._:-]`, otherwise replace with a keyed FxHash-style hex digest. Raw value never logged; dashboard shows only a truncated keyed label. Requests without any key get no affinity and no serialization.
+- Alternatives considered: rejecting ambiguous multi-header requests (too strict for clients we don't control); hashing the message list (explicitly forbidden by skill).
+- Consequences: Hermes/OpenCode likely send none of these → most traffic runs without affinity; documented as a limitation with optional client-side header config.
+- Verification: Phase 4 unit tests for precedence, normalization, length cap, no-collision for keyless requests.
+
+## ADR-007 — Streaming queue-wait strategy: A (delay headers until assignment)
+
+- Date: 2026-12-17
+- Status: accepted
+- Context: skill offers strategy A (hold headers until backend assigned) vs B (SSE comment heartbeats while queued).
+- Decision: strategy A for MVP. While a stream request waits, the client connection is kept open without response headers until a backend is assigned; then upstream stream bytes flow through. No queue-progress pseudo-events, no comment heartbeats in MVP.
+- Alternatives considered: strategy B (needs client/proxy tolerance testing against Hermes/OpenCode; defer).
+- Consequences: idle intermediaries with short timeouts could drop long queue waits; mitigated by `queue_wait_timeout` (300s default) and documented. Revisit if real clients show problems.
+- Verification: Phase 6 integration tests (queued stream delivers after node frees; cancel while queued removes request).
+
+## ADR-008 — Queue limits and defaults
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: bounded global FIFO with aging. Defaults (all configurable): `max_queued=64`, `queue_wait_timeout=300s`, `total_request_timeout=1800s`, `max_per_session_pending=8`, request body limit 32 MiB. Queue full → HTTP 429 with OpenAI error body and `Retry-After: 5`. Aging: effective priority improves with wait time so low-priority requests cannot starve; per-profile priority is a bounded tie-breaker only.
+- Alternatives considered: unbounded queue (rejected: memory risk, skill requires bounds); priority-only without aging (starvation risk).
+- Consequences: clients may see 429 under saturation — correct, documented, OpenAI-shaped.
+- Verification: Phase 4 tests (bounded, 429 shape, aging starvation, per-session pending cap).
+
+## ADR-009 — Upstream retry policy
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: retry at most once, only if ALL hold: no response bytes committed downstream; failure is connect-level (connect refused, DNS failure, connect timeout); retry count < 1; old reservation released before acquiring a new one on a different eligible backend. Never retry on upstream HTTP status errors or after any stream byte was forwarded.
+- Alternatives considered: retrying 5xx (rejected: llama-server may have started generation; duplicate-execution risk); unbounded retry (rejected).
+- Consequences: single attempt is the common path; transient node restarts covered for the connect window only.
+- Verification: Phase 6 tests (retry before commit; no retry after first downstream byte; reservation released on retry path).
+
+## ADR-010 — Upstream request construction
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: build upstream requests from an allowlist, never blind-forward client headers. Forward: `Accept: text/event-stream` when streaming. Optional `upstream.extra_headers` from config (never from client). The `model` field sent upstream is replaced with the deployment's configured `backend_model` (llama-server commonly ignores it, but we control what is sent). Client body JSON is passed through except `model` is rewritten; unknown client fields are preserved (not dropped) per skill. No cookies, no `Authorization` from client unless `upstream.forward_authorization: true` (default false).
+- Consequences: clients cannot inject arbitrary upstream headers; safe default for private LAN.
+- Verification: Phase 6 tests (allowlist behavior, model rewrite, unknown-field passthrough).
+
+## ADR-011 — Admin API access policy
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: server binds `127.0.0.1` by default (`server.bind`). `/admin/*`, `/ui`, `/metrics` are protected by an optional bearer `admin.token` (config). If `server.bind` is a non-loopback address, startup fails unless either a token is set or `server.insecure_admin_exposure: true` is explicitly configured. Dashboard/API never expose prompt bodies, raw session IDs, node credentials, or auth headers.
+- Consequences: safe out-of-the-box on a laptop; LAN deployment requires one deliberate flag.
+- Verification: Phase 9 tests (non-loopback without token fails fast; token mismatch → 401; snapshot redaction).
+
+## ADR-012 — Metrics export
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: hand-rolled Prometheus text-format exporter at `/metrics` (counters: requests_total by profile/state, queue gauge, node up gauge, active reservations gauge; no heavy metrics ecosystem dependency).
+- Consequences: minimal deps per skill guidance; format stable and simple.
+- Verification: Phase 7 tests (output shape, bounded values).
+
+## ADR-013 — YAML parsing
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: use `serde_yaml_ng` 0.10.0. `serde_yaml` 0.9.34 is deprecated upstream; skill forbids relying on abandoned crates.
+- Consequences: maintained parser; API compatible with serde_yaml usage patterns.
+- Verification: Phase 2 config tests.
+
+## ADR-014 — Dashboard delivery
+
+- Date: 2026-12-17
+- Status: accepted
+- Decision: single self-contained `ui/index.html` embedded via `include_str!`, served at `/` and `/ui`; plain HTML/CSS/JS, no Node toolchain; updates by polling `GET /admin/api/state` every 2s with cancellation on page unload. SSE event stream deferred (documented polling fallback satisfies the skill requirement).
+- Alternatives considered: SSE push (added complexity; polling at this scale is fine); rust-embed (unneeded for one file).
+- Consequences: no external runtime dependency; ≤2s state staleness acceptable for ops dashboard.
+- Verification: Phase 8 (counts match API; zero-data/stale rendering).
+
+## Decision template
+
+## ADR-NNN — Title
+- Date:
+- Status: proposed | accepted | superseded | rejected
+- Context:
+- Decision:
+- Alternatives considered:
+- Consequences:
+- Verification:
