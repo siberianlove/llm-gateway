@@ -15,7 +15,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 7 | Admin APIs, metrics, bounded activity | DONE | Snapshot consistency + privacy tests |
 | 8 | Embedded web UI | DONE | Active counts and total queue shown correctly |
 | 9 | Resilience, security, shutdown, docs | DONE | Body-limit 413 + timeout-matrix tests (106 green), redaction audit, CORS-none decision, README, ADR-018 (WORK_LOG S8) |
-| 10 | Full verification and handoff | IN PROGRESS | Cleanup + backend auth (ADR-019, 112 tests) + CI matrix done; real-node smoke + final handoff pending |
+| 10 | Full verification and handoff | DONE | Cleanup + backend auth (ADR-019) + CI matrix + real-node smoke (PASS, WORK_LOG S10) + A-17 test; 113 tests green; ACCEPTANCE A-01..A-25 PASS |
 
 ## Phase 0 — Repository discovery and baseline (facts)
 

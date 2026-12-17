@@ -606,7 +606,7 @@ mod tests {
     use crate::testutil::{spawn_mock, wait_until};
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     fn backend_cfg(id: &str, endpoint: String, max_parallel: u32, rank: u32) -> BackendConfig {
@@ -1144,6 +1144,84 @@ mod tests {
             // drops it (client disconnect), `Drop` below fires.
             Poll::Pending
         }
+    }
+
+    /// A-17 / ADR-009: once stream bytes are committed downstream, an
+    /// upstream mid-stream failure must NOT trigger a retry — the stream
+    /// terminates (with an error), and the upstream is contacted exactly
+    /// once. A retry after commit would show up as a second hit.
+    #[tokio::test]
+    async fn no_retry_after_stream_bytes_committed() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let up = spawn_mock(flaky_sse_app(hits.clone())).await;
+        let cfg = config_with(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 1)],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", true)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        // Headers committed before any body byte: 200 + SSE.
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.bytes_stream();
+        // First frame arrives downstream — the commit point is passed.
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("first frame in time")
+            .expect("stream item")
+            .expect("ok chunk");
+        assert!(first.starts_with(b"data: "));
+        // Upstream then fails mid-stream: the stream must terminate (error
+        // or abrupt end), never restart from the beginning.
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        match second {
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => {} // terminated as expected
+            Ok(Some(Ok(chunk))) => {
+                panic!("unexpected second frame after mid-stream failure: {chunk:?}")
+            }
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "upstream must be contacted exactly once (no retry after commit, ADR-009)"
+        );
+        token.cancel();
+    }
+
+    /// Mock app: counts hits; each request emits one SSE frame, waits briefly
+    /// (so the frame reaches the client — commit point passed), then the body
+    /// stream fails hard (simulated mid-stream upstream failure).
+    fn flaky_sse_app(hits: Arc<AtomicUsize>) -> axum::Router {
+        use futures_util::stream;
+        async fn flaky(State(hits): State<Arc<AtomicUsize>>) -> Response {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let frame = stream::once(async {
+                Ok::<Bytes, std::io::Error>(Bytes::from(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+                ))
+            });
+            let fail = stream::once(async {
+                // Let hyper flush the frame downstream before failing; the
+                // client must have committed bytes by the time this fires.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Err(std::io::Error::other(
+                    "simulated mid-stream upstream failure",
+                ))
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(frame.chain(fail)))
+                .unwrap()
+        }
+        axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(flaky))
+            .with_state(hits)
     }
 
     impl Drop for OneFrameStream {

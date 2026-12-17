@@ -4,9 +4,9 @@
 
 ## Status
 
-- Overall: `IN PROGRESS`
-- Current phase: `10 — Full verification + handoff` (cleanup + backend auth + CI done; real-node smoke pending)
-- Last updated: `2026-12-17 22:20 +05`
+- Overall: `COMPLETE`
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test)
+- Last updated: `2026-12-17 22:35 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -38,22 +38,23 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 10 (code cleanup): resolved temporary allowances — removed unused direct `tower-http` dep + `unused_dependencies` lint block, removed genuinely dead code (`as_str`, `from_backend`, `with_client`, `is_terminal`), wired `routable_profiles` into `/v1/models` (routable-ids-only), replaced the stale dead-code allow with a scoped documented justification. clippy -D warnings clean; 106 passed.
   - Phase 10 (backend auth, ADR-019): per-backend `authorization` / `authorization_env` (verbatim `Authorization` header value; YAML wins, env fallback; control characters rejected at validation). Applied to health probe, `/slots`, `/metrics`, and chat (stream + non-stream). Never logged; `/admin/config` exposes only `authorization_configured` (boolean). 6 new tests; 112 passed. Unblocks the real-node smoke against the auth-protected endpoint.
   - Phase 10 (CI): `.github/workflows/ci.yml` — fmt/clippy/test on linux x64+arm64, macOS arm64+x64, Windows x64+arm64, plus release LTO build (`--locked`) on linux x64.
+  - Phase 10 (real-node smoke, PASS): against the auth-protected `https://llm.siberianlove.ru` (llama-swap front, model `qwen4-35b-mtp`): `/health` probe 200 with `Authorization` → node healthy; `/v1/models` 200; live non-stream completion 200 (1.1s, real tokens); live stream → 25 SSE frames + `[DONE]` (`text/event-stream`); clean graceful shutdown (exit 0). Checklist items 1/2/4/5/8 verified live; item 3 (slots/metrics absence) is handled by design (never affects health); item 6 (queueing) and item 7 (/metrics under load) are covered by the automated suite rather than the single-node live run.
+  - Phase 10 (A-17 closed): `no_retry_after_stream_bytes_committed` — mid-stream upstream failure after committed bytes terminates the stream; upstream hit counter stays 1 (no retry post-commit, ADR-009). ACCEPTANCE A-17 flipped NOT TESTED → PASS; all A-01..A-25 now PASS.
 - Verification run:
-  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 112 passed, 0 failed — all OK; see WORK_LOG Sessions 8–10.
+  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 113 passed, 0 failed — all OK; see WORK_LOG Sessions 8–10.
 - Known gaps / blockers:
-  - **Real-node smoke (Phase 10):** no local llama.cpp node, but the user-provided auth-protected endpoint `https://llm.siberianlove.ru` (model `gpt-oss-20b`, Hermes provider) is a valid smoke target now that backend auth exists (ADR-019). Remaining: run the checklist below against it (probe 200, live non-stream + stream completion, queue/observability as applicable), then tag.
-  - CI matrix first run happens on push; watch for platform-specific failures (expected: none — pure-Rust deps, rustls, cfg-guarded signals).
+  - CI matrix first green run pending (watch `.github/workflows/ci.yml` on the final push; expected green — pure-Rust deps, rustls, cfg-guarded signals).
   - Temporary `#![allow(dead_code)]` retained deliberately (scoped, documented in `main.rs`): bin crate with test-exercised helpers + documented domain-model surface; genuinely dead code was removed.
 
 ## Exact resume instructions
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 10: code cleanup, backend auth (ADR-019), and CI are done. Remaining: run the real-node smoke against `https://llm.siberianlove.ru` (auth-protected; use `authorization_env`), then final docs sweep (PROJECT_STATE → DONE, ACCEPTANCE sign-off) and tag + handoff summary.
+3. Project is COMPLETE: all phases done, real-node smoke passed, ACCEPTANCE A-01..A-25 PASS. Remaining hygiene: confirm the CI matrix's first green run on GitHub Actions; tag a release if desired.
 
 ## Next action
 
-`Phase 10 (remaining): real-node smoke against https://llm.siberianlove.ru (backend auth ADR-019), then final docs sweep + tag/handoff.`
+`Handoff complete. Optional: verify CI green on origin/main and tag a release (e.g. v0.1.0).`
 
 ## Risks / assumptions to verify
 

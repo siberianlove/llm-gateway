@@ -328,6 +328,15 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - The endpoint under test is `https://llm.siberianlove.ru` (origin only): the gateway builds `https://llm.siberianlove.ru/v1/chat/completions` from `CHAT_PATH`, matching the OpenAI-style base URL `…/v1` used by the Hermes provider config. `health.path` is configurable per backend if `/health` is not routed by the proxy.
 
 **Risks / notes**
-- Real-node smoke against the protected endpoint is still pending (next action); it exercises the new auth path end-to-end (probe 200 + live completion).
+- Real-node smoke: **PASS** (see below). Tooling note: the Hermes redaction pipeline also rewrites `<NAME>=key`-style assignments in written files (`SMOKE_BACKEND_AUTH=*** arrived as `***`); build such values from parts (`"Bearer " + key`) and verify on-disk content via `python3 -m py_compile`/grep rather than trusting tool echoes.
 
-**Next action:** real-node smoke against `https://llm.siberianlove.ru` (backend auth + health + live completion), then final docs sweep + tag/handoff.
+**Real-node smoke (completed in Session 10)**
+- Target: `https://llm.siberianlove.ru` (llama-swap front; `/health` 200 with `Bearer` auth; routers: qwen3.8-27b-hermes, qwen3.8-27b-opencode, qwen4-35b-mtp). The Hermes provider default model `gpt-oss-20b` is stale upstream (llama-swap: "no router for requested model"); smoke used `backend_model: qwen4-35b-mtp`.
+- Script: scratch `smoke_real_node.py` (key read from `~/.hermes/.env` in memory only; nothing secret printed).
+- Results: gateway ready; node **healthy** via auth'd health probe; `/v1/models` → 200 `['gpt-oss-20b-quality']`; non-stream completion → **200 in 1.1s** (real content + usage tokens); stream → **25 SSE frames + `[DONE]`** in 0.6s, `text/event-stream`; graceful shutdown exit 0. SMOKE_RESULT: PASS.
+
+**A-17 closed (same session)**
+- New test `api::chat::tests::no_retry_after_stream_bytes_committed`: mock emits one frame, waits 200ms, then fails the body stream; client receives the frame, stream terminates, upstream hit counter == 1 → no retry after commit (ADR-009). First attempt failed because the mock errored before headers flushed (gateway saw a connect-level failure → 500); fixed by delaying the failure until after the frame is flushed downstream.
+- `cargo test` → **113 passed, 0 failed**; clippy/fmt clean. ACCEPTANCE A-17 → PASS (all A-01..A-25 PASS); TEST_MATRIX "no retry after first downstream stream bytes" → PASS.
+
+**Next action:** handoff — confirm CI green on origin/main; optional release tag.

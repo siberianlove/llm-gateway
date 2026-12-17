@@ -60,7 +60,7 @@
 | Proxy | non-stream success and error mapping | integration | PASS | backend tests: chat_success_returns_json_and_rewrites_model, chat_upstream_error_maps_status, chat_connect_refused_is_unreachable |
 | Proxy | SSE frames, `[DONE]`, passthrough | integration | PASS (partial) | stream_passthrough_preserves_bytes; split-frame/backpressure edge cases deferred to Phase 6 integration suite |
 | Proxy | client disconnect cancels upstream | integration | PASS (client-level) | chat_cancel_during_request (CancellationToken aborts in-flight upstream call); end-to-end HTTP disconnect in Phase 6 |
-| Proxy | no retry after first downstream stream bytes | integration | NOT TESTED | |
+| Proxy | no retry after first downstream stream bytes | integration | PASS | api::chat::tests::no_retry_after_stream_bytes_committed (hit counter == 1 after mid-stream failure post-commit) |
 | Dashboard | counts equal scheduler snapshot | integration/UI | NOT TESTED | |
 | Security | prompt/auth/session data redacted from logs/UI | tests/review | PASS | Phase 9 audit of every info!/warn!/error!/debug! site (no prompt bodies, no tokens; sessions only via affinity::redacted_label keyed digest); ActivityEntry/config-dump carry metadata only; affinity::tests::keyed_labels_are_stable_and_redacted; ADR-018 |
 | Shutdown | stop accepting, drain, cancel, discard queued | integration | NOT TESTED | |
