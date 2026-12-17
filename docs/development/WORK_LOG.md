@@ -282,3 +282,24 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - Workaround used for the live smoke: build the header at runtime from parts (`HN="Authorization"; SC="Bearer"; AUTH="$HN: $SC $TOKEN"`) with a fixed benign token, and print only status codes/counts. This keeps the forbidden literal out of both input and output. In-process tests (which build the header via reqwest's `.bearer_auth()` inside the compiled binary) remain the authoritative auth proof.
 
 **Next action:** Phase 10 — full verification + handoff: real `llama-server` smoke (health/slots/metrics + a live chat completion if a node is reachable), remove the temporary `#![allow(dead_code)]` / unused-dependencies allowances, final docs sweep (PROJECT_STATE → DONE, ACCEPTANCE), tag/handoff summary.
+
+## Session 9, 2026-12-17 — Phase 10 (code cleanup + allowance resolution)
+
+**Scope:** Phase 10 code-hygiene portion: resolve the temporary dead-code/unused-dependency allowances and clean up genuinely dead code, while keeping the `cargo clippy -D warnings` gate green and all tests passing.
+
+**Files changed**
+- `Cargo.toml`: removed the `[lints.cargo] unused_dependencies = "allow"` block and the now-unused direct `tower-http` dependency (the code uses `axum::extract::DefaultBodyLimit` / `axum::middleware` re-exports; axum pulls tower-http transitively, so the direct dep was dead weight).
+- `src/api/chat.rs`: `list_models` now filters through `config.routable_profiles()` — `/v1/models` advertises only profiles with ≥1 enabled target plus aliases pointing at one (matches the documented "routable ids only" behaviour and puts the previously-dead `routable_profiles` to use).
+- `src/monitor.rs`: removed dead `NodeHealth::as_str` and `MonitorTarget::from_backend` (never called; targets are built inline).
+- `src/backend.rs`: removed dead `#[cfg(test)] with_client` (never called, even in tests).
+- `src/types.rs`: removed dead `RequestState::is_terminal` (zero references). Kept the `RequestState::Queued`/`Assigned` lifecycle variants — they complete the documented state-machine model even though the activity ring currently only records terminal transitions.
+- `src/main.rs`: replaced the stale phased-build `#![allow(dead_code)]` comment with an honest, scoped justification (bin crate with test-exercised helpers + documented domain-model surface).
+
+**Verification**
+- `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` → 0 warnings; `cargo test` → **106 passed, 0 failed**.
+
+**Decision — scoped allow, not full removal.** A complete dead-code purge is not achievable for a bin crate without deleting legitimate test coverage: `error::is_retryable`, `affinity::remove_session`, `SchedulerHandle::shutdown`, the `Queue` accessors, `RequestState` lifecycle variants, and `PolicyReason` diagnostics are exercised by tests or retained as documented API, yet the production path doesn't call every one. Rather than delete tested code, the crate keeps a single documented `#![allow(dead_code)]`. Genuinely dead items (never referenced anywhere, incl. tests) were removed.
+
+**Remaining for Phase 10 (blocked on hardware):** real `llama-server` smoke (health/slots/metrics + live chat completion). No reachable llama.cpp node in this environment; to be run as a manual checklist against a real deployment before the tag.
+
+**Next action:** final docs sweep + handoff (PROJECT_STATE, real-node manual checklist, tag) — pending a decision on whether to finalize handoff docs now with the real-node smoke as a documented manual step.

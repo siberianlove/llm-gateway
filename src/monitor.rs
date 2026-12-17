@@ -36,17 +36,6 @@ pub enum NodeHealth {
     Disabled,
 }
 
-impl NodeHealth {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NodeHealth::Unknown => "unknown",
-            NodeHealth::Healthy => "healthy",
-            NodeHealth::Unavailable => "unavailable",
-            NodeHealth::Disabled => "disabled",
-        }
-    }
-}
-
 /// Raw, bounded `/slots` observation (JSON text truncated). Display-only.
 #[derive(Debug, Clone)]
 pub struct SlotsObservation {
@@ -140,15 +129,6 @@ impl NodeStates {
 pub struct MonitorTarget {
     pub backend: BackendConfig,
     pub probe_interval: Duration,
-}
-
-impl MonitorTarget {
-    pub fn from_backend(b: &BackendConfig) -> Self {
-        Self {
-            backend: b.clone(),
-            probe_interval: b.health.probe_interval,
-        }
-    }
 }
 
 /// Spawn the monitor loop for the given targets. Returns a cancellation token

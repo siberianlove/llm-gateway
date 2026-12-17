@@ -54,12 +54,6 @@ impl BackendClient {
         Self { http }
     }
 
-    /// Construct for tests with a custom client.
-    #[cfg(test)]
-    pub fn with_client(http: reqwest::Client) -> Self {
-        Self { http }
-    }
-
     /// Non-streaming chat completion. Returns the parsed upstream JSON body.
     pub async fn chat(
         &self,

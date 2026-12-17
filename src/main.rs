@@ -5,8 +5,14 @@
 //! bounded drain. Unimplemented routes keep the 501 placeholder (never
 //! advertised).
 
-// Phased build: config/error/scheduler items are consumed by later phases
-// (backend, scheduler, API, admin). Remove this in Phase 10 final verification.
+// This crate is a binary, and a handful of pub helpers/diagnostics are exercised
+// only by the test suite or retained as part of the documented domain model
+// (e.g. `error::is_retryable`, `affinity::remove_session`,
+// `SchedulerHandle::shutdown`, `Queue` accessors, the `RequestState` lifecycle
+// variants, `PolicyReason` diagnostics). The production path does not call every
+// one of them, so the bin target would otherwise report dead-code warnings; a
+// crate-level allow keeps `cargo clippy -D warnings` green without deleting
+// legitimate, exercised code.
 #![allow(dead_code)]
 
 mod api;

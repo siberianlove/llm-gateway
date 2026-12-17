@@ -49,14 +49,24 @@ use crate::types::{QueuedRequest, RequestId, SessionKey, SubmitEvent};
 /// Only implemented/routable endpoints are advertised (skill rule); the
 /// listing order is deterministic (profiles in config order, aliases sorted).
 pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Expose only routable profiles (>=1 enabled target) and aliases that point
+    // at one; unroutable ids are omitted (model IDs are routing profiles).
+    let routable = state.config.routable_profiles();
     let mut data: Vec<Value> = Vec::new();
-    for p in &state.config.profiles {
+    for p in &routable {
         data.push(model_entry(&p.id));
     }
     let mut aliases: Vec<&String> = state.config.aliases.keys().collect();
     aliases.sort();
     for a in aliases {
-        data.push(model_entry(a));
+        let routable_target = state
+            .config
+            .aliases
+            .get(a)
+            .is_some_and(|pid| routable.iter().any(|p| p.id == *pid));
+        if routable_target {
+            data.push(model_entry(a));
+        }
     }
     debug!(count = data.len(), "model listing");
     (

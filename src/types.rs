@@ -37,18 +37,6 @@ pub enum RequestState {
     TimedOut,
 }
 
-impl RequestState {
-    pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            RequestState::Completed
-                | RequestState::Failed
-                | RequestState::Cancelled
-                | RequestState::TimedOut
-        )
-    }
-}
-
 /// Why a request is waiting instead of dispatched. Surfaced in the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
