@@ -10,7 +10,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 2 | Rust skeleton, validated YAML config, CLI | DONE | Config tests (21) + fmt/clippy/test green; binary smoke (WORK_LOG S1) |
 | 3 | Backend client, health monitor, optional slots/metrics | DONE | 14 mock-upstream tests: transitions, backoff, recovery, optional metrics absence (WORK_LOG S2) |
 | 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | DONE | 30 scheduler/queue/affinity tests: race, session serialization, recovery, cancel, bounded, exactly-once, aging (WORK_LOG S3) |
-| 5 | Profile policies and scheduler | NOT STARTED | Deterministic quality/balanced/throughput tests |
+| 5 | Profile policies and scheduler | DONE | 19 policy/scheduler tests: rank order, spill+wait budget, floor, affinity tie-break, balanced/throughput scoring (WORK_LOG S4) |
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | NOT STARTED | Streaming/non-streaming integration tests |
 | 7 | Admin APIs, metrics, bounded activity | NOT STARTED | Snapshot consistency + privacy tests |
 | 8 | Embedded web UI | NOT STARTED | Active counts and total queue shown correctly |
@@ -80,6 +80,7 @@ Requirement → module mapping:
 - Files: `src/scheduler/policy.rs`.
 - Exit: synthetic node-state tests for quality/balanced/throughput incl. fallback wait budget (fake clock) and quality floor.
 - Note: replace/augment `select_backend()` in `mod.rs` with per-strategy scoring from `policy.rs`; keep the same signature so the actor loop is unchanged.
+- **DONE (WORK_LOG Session 4):** `policy.rs` implements all three strategies with documented weights; actor delegates and logs decision reason/score; `WaitReason::QualityWait` added. Semantics note: under quality, rank wins over affinity (affinity tie-breaks within the best tier only).
 
 ### Phase 6 — OpenAI API and streaming proxy
 - Files: `src/api/chat.rs`, `src/api/errors.rs`, integration tests with mock axum upstream.

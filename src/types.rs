@@ -56,6 +56,9 @@ pub enum WaitReason {
     NoEligibleBackend,
     /// Another request from the same session is assigned (ordering guard).
     SessionBusy,
+    /// quality strategy: waiting for the best-ranked backend within the
+    /// configured wait-for-better budget (Phase-5 quality semantics).
+    QualityWait,
 }
 
 /// A request accepted by the gateway, awaiting or holding a backend slot.

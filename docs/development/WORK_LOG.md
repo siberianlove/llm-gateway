@@ -131,3 +131,32 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - `force_health` is test-only (`#[cfg(test)]`).
 
 **Next action:** Phase 5 — profile selectors with synthetic states and fake time; `/v1/models` listing data; decision explanations.
+
+## Session 4, 2026-12-17 — Phase 5 complete
+
+**Scope:** scheduler and profile policies (IMPLEMENTATION_PLAN Phase 5).
+
+**Files added/changed**
+- `src/scheduler/policy.rs` (new): pure policy functions `decide()` per `Strategy`:
+  - quality: best-rank-tier free slot wins (affinity tie-break within tier); otherwise wait for the tier within `wait_for_better_model_ms` (`WaitBetterModel{budget_left}`), then fall back to the best-ranked backend with a free slot; never waits forever. Quality floor (`max_rank`) excludes backends.
+  - balanced: documented weights `W_QUALITY=2.0, W_CAPACITY=2.0, W_LATENCY=1.0, W_AFFINITY=1.0`; quality normalised over the profile's full target rank range; capacity = free/max_parallel; latency = mean probe samples normalised (missing samples score 1.0 — never penalised); affinity = bounded bonus. Only free-slot backends compete, so affinity can never pin a busy node. Tie-break: id.
+  - throughput: most free capacity above the floor; tie-break affinity, then rank, then id. Full nodes excluded, so the best quantization is never overloaded while headroom exists elsewhere.
+  - `PolicyDecision{backend_id, reason, score}` + `PolicyReason` enum for diagnostics; `PolicyInput` carries `now`/`queued_since` explicitly (fake-clock friendly, no wall-clock reads inside).
+- `src/scheduler/mod.rs`: `select_backend()` delegates to `policy::decide` (+ `queued_since`); decision reason/score logged via `tracing::debug!` on fresh submit and queued dispatch; `wait_reason()` uses the policy to distinguish `QualityWait` / `NoCapacity` / `NoEligibleBackend`.
+- `src/types.rs`: `WaitReason::QualityWait` added (queue-view reason per skill).
+- Semantics change vs Phase 4 (documented): under quality, rank order wins over the affinity hint; affinity only tie-breaks within the best rank tier. The Phase-4 test asserting "affinity beats rank" was rewritten to assert rank-wins; new test `quality_affinity_breaks_ties_within_best_rank` covers the tie-break case.
+
+**Verification**
+- `cargo test` → 86 passed, 0 failed (+19: 18 policy unit tests with synthetic states and injected Instants, 1 new scheduler test).
+- `cargo clippy --all-targets --all-features -- -D warnings` → 0 warnings.
+- `cargo fmt --check` → clean.
+
+**Decisions / deviations**
+- Balanced weights fixed and documented rather than user-configurable for MVP (config change deferred; skill allows documented normalization).
+- Latency normalisation uses probe samples only; `/metrics` throughput counters not wired into scoring yet (corroborating observations per architecture doc).
+- Wait-for-better budget evaluated per tick against `queued_since`; no extra timer needed.
+
+**Risks / notes**
+- `WaitReason` is computed at enqueue time; a queued request's reason can go stale as node state changes (queue view refresh in Phase 7 can recompute).
+
+**Next action:** Phase 6 — OpenAI Chat Completions API: `/v1/models`, `/v1/chat/completions` (non-stream + SSE passthrough via `BackendClient`), request validation, queued-stream behavior per ADR-007 (hold until `SubmitEvent::Dispatched`), disconnect cancellation, OpenAI error shapes; integration tests with mock axum upstreams.

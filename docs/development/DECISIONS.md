@@ -125,3 +125,14 @@ Append decisions. Never erase superseded decisions; mark them superseded and lin
 - Alternatives considered:
 - Consequences:
 - Verification:
+
+## ADR-015: Profile selection semantics per strategy (Phase 5)
+
+- **Context:** Phase 4 shipped a single basic selector (affinity > rank > utilization). The skill requires explicit, documented, deterministic semantics for `quality`, `balanced`, and `throughput`, tested with synthetic node states.
+- **Decision:**
+  - `quality`: rank order is authoritative. A best-rank-tier backend with a free slot is selected (affinity tie-breaks within the tier only). If the whole best tier is busy, the request waits up to `profile.wait_for_better_model_ms` (`WaitBetterModel`), then falls back to the best-ranked backend with a free slot. Never waits forever.
+  - `balanced`: composite score, weights `W_QUALITY=2.0, W_CAPACITY=2.0, W_LATENCY=1.0, W_AFFINITY=1.0`, quality normalised over the profile's target rank range, latency from probe samples (missing samples score best, never penalised). Only backends with a free slot compete. Tie-break: id.
+  - `throughput`: most free capacity above the quality floor; tie-break affinity → rank → id.
+  - Affinity is a hint everywhere: tie-break (quality/throughput) or bounded score bonus (balanced). It never selects a busy/unhealthy node and never outweighs a materially better alternative.
+- **Consequences:** Phase-4 behavior "affinity beats rank" is superseded: under quality, a free better-ranked backend now wins over the affinity hint (documented; test rewritten). Decision reason/score are logged per dispatch for diagnostics (`PolicyReason`).
+- **Verification:** 18 policy unit tests (synthetic states, injected `Instant`s) + scheduler integration tests; see TEST_MATRIX routing rows.

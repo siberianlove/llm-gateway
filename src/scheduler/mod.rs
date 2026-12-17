@@ -16,6 +16,7 @@
 //! 8. The queue is bounded (`defaults.max_queued`).
 
 pub mod affinity;
+pub mod policy;
 pub mod queue;
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +35,7 @@ use crate::types::{
 };
 
 use affinity::AffinityMap;
+use policy::PolicyDecision;
 use queue::{BackendSel, Queue};
 
 /// Default affinity TTL. The skill requires a TTL; making it configurable is
@@ -90,27 +92,10 @@ struct Scheduler {
     draining: bool,
 }
 
-/// Eligible backends for a profile given a monitor snapshot: enabled,
-/// health-dispatchable, within the quality floor, with a free slot.
-/// Free function so scheduler selection closures can borrow disjoint fields.
-fn eligible_backends<'a>(
-    backends: &'a [BackendConfig],
-    profile: &crate::config::ProfileConfig,
-    snap: &HashMap<String, NodeState>,
-    reservations: &HashMap<BackendId, usize>,
-) -> Vec<&'a BackendConfig> {
-    backends
-        .iter()
-        .filter(|b| profile.targets.contains(&b.id) && b.enabled)
-        .filter(|b| snap.get(&b.id).map(|s| s.dispatchable()).unwrap_or(false))
-        .filter(|b| profile.max_rank.is_none_or(|floor| b.quality_rank <= floor))
-        .filter(|b| reservations.get(&b.id).copied().unwrap_or(0) < b.max_parallel as usize)
-        .collect()
-}
-
-/// Basic Phase-4 selection: soft affinity preference first, then quality
-/// rank, then lowest utilization, then id (deterministic tie-breaks). Full
-/// per-strategy policies (quality/balanced/throughput) land in Phase 5.
+/// Phase-5 selection: delegate to the pure policy functions in `policy.rs`
+/// with explicit inputs (fake-clock friendly). Returns the decision with a
+/// diagnostic reason; `None` when nothing is dispatchable right now (queue
+/// reasons are computed separately by `wait_reason`).
 #[allow(clippy::too_many_arguments)]
 fn select_backend(
     backends: &[BackendConfig],
@@ -120,25 +105,25 @@ fn select_backend(
     affinity: &AffinityMap,
     session: Option<&str>,
     now: Instant,
-) -> Option<BackendSel> {
-    let eligible = eligible_backends(backends, profile, snap, reservations);
-    if eligible.is_empty() {
-        return None;
+    queued_since: Option<Instant>,
+) -> Option<PolicyDecision> {
+    let aff = session.and_then(|s| affinity.get(s, now).cloned());
+    let input = policy::PolicyInput {
+        now,
+        backends,
+        profile,
+        states: snap,
+        reservations,
+        affinity: aff.as_ref(),
+        queued_since,
+    };
+    match policy::decide(&input) {
+        policy::PolicyOutcome::Selected(d) => Some(d),
+        // WaitBetterModel (quality budget) and NothingDispatchable both mean
+        // "not now" — the request stays queued and `wait_reason` explains it.
+        policy::PolicyOutcome::WaitBetterModel { .. }
+        | policy::PolicyOutcome::NothingDispatchable => None,
     }
-    let affinity_pref = session.and_then(|s| affinity.get(s, now).cloned());
-    let mut sorted = eligible;
-    sorted.sort_by(|a, b| {
-        let a_pref = affinity_pref.as_deref() == Some(a.id.as_str());
-        let b_pref = affinity_pref.as_deref() == Some(b.id.as_str());
-        b_pref
-            .cmp(&a_pref)
-            .then(a.quality_rank.cmp(&b.quality_rank))
-            .then(reservations.get(&a.id).cmp(&reservations.get(&b.id)))
-            .then(a.id.cmp(&b.id))
-    });
-    Some(BackendSel {
-        backend_id: sorted[0].id.clone(),
-    })
 }
 
 impl Scheduler {
@@ -201,7 +186,7 @@ impl Scheduler {
         {
             return None; // ordering guard: session already has work
         }
-        let sel = select_backend(
+        let decision = select_backend(
             &self.config.backends,
             &profile,
             snap,
@@ -209,12 +194,20 @@ impl Scheduler {
             &self.affinity,
             req.session.as_deref(),
             Instant::now(),
+            Some(req.submitted_at),
         )?;
+        debug!(
+            request_id = req.id,
+            backend = %decision.backend_id,
+            reason = ?decision.reason,
+            score = decision.score,
+            "policy decision (fresh submit)"
+        );
         let backend = self
             .config
             .backends
             .iter()
-            .find(|b| b.id == sel.backend_id)?
+            .find(|b| b.id == decision.backend_id)?
             .clone();
         if !self.try_reserve(&backend.id, backend.max_parallel) {
             return None;
@@ -249,20 +242,31 @@ impl Scheduler {
         {
             return WaitReason::SessionBusy;
         }
-        let healthy = self
-            .config
-            .backends
-            .iter()
-            .filter(|b| profile.targets.contains(&b.id) && b.enabled)
-            .filter(|b| {
-                profile.max_rank.is_none_or(|f| b.quality_rank <= f)
-                    && snap.get(&b.id).is_some_and(|s| s.dispatchable())
-            })
-            .count();
-        if healthy == 0 {
-            WaitReason::NoEligibleBackend
-        } else {
-            WaitReason::NoCapacity
+        let now = Instant::now();
+        let aff = req
+            .session
+            .as_deref()
+            .and_then(|s| self.affinity.get(s, now).cloned());
+        let input = policy::PolicyInput {
+            now,
+            backends: &self.config.backends,
+            profile,
+            states: snap,
+            reservations: &self.reservations,
+            affinity: aff.as_ref(),
+            queued_since: Some(req.submitted_at),
+        };
+        match policy::decide(&input) {
+            // Defensive: decide said dispatchable but the caller queued it.
+            policy::PolicyOutcome::Selected(_) => WaitReason::NoCapacity,
+            policy::PolicyOutcome::WaitBetterModel { .. } => WaitReason::QualityWait,
+            policy::PolicyOutcome::NothingDispatchable => {
+                if policy::has_eligible(&input) {
+                    WaitReason::NoCapacity
+                } else {
+                    WaitReason::NoEligibleBackend
+                }
+            }
         }
     }
 
@@ -451,7 +455,7 @@ impl Scheduler {
                 },
                 |req| {
                     let profile = config.resolve_profile(&req.profile)?;
-                    select_backend(
+                    let decision = select_backend(
                         &config.backends,
                         profile,
                         &snap,
@@ -459,7 +463,18 @@ impl Scheduler {
                         &self.affinity,
                         req.session.as_deref(),
                         now,
-                    )
+                        Some(req.submitted_at),
+                    )?;
+                    debug!(
+                        request_id = req.id,
+                        backend = %decision.backend_id,
+                        reason = ?decision.reason,
+                        score = decision.score,
+                        "policy decision (queued dispatch)"
+                    );
+                    Some(BackendSel {
+                        backend_id: decision.backend_id,
+                    })
                 },
             );
             let Some((mut entry, sel)) = selected else {
@@ -1021,10 +1036,12 @@ mod tests {
 
     #[tokio::test]
     async fn affinity_prefers_last_successful_backend() {
-        // b1: rank 1 (better), b2: rank 2. Session s2 succeeds on b2 while
-        // b1 is busy; afterwards b1 is free again and s2's next request must
-        // still prefer its last backend b2 over the better-ranked b1 —
-        // affinity is a tie-breaker that beats rank.
+        // Phase-5 quality semantics (documented in scheduler/policy.rs):
+        // quality honours the configured rank order; affinity only breaks
+        // ties within the best rank tier. So when session s2's last backend
+        // (b2, rank 2) frees up a *better-ranked* backend (b1, rank 1), the
+        // next request moves to b1 — affinity is a locality hint, not a pin
+        // (skill: "a chat can move between computers").
         let cfg = make_config(
             vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 2)],
             vec![profile_cfg("p1", &["b1", "b2"])],
@@ -1043,8 +1060,7 @@ mod tests {
         }
         h.complete(1, Completion::Ok);
 
-        // s2 lands on b2 (b1 busy? no — free now, rank order picks b1…).
-        // To force s2 onto b2 we occupy b1 with a filler request first.
+        // Occupy b1 with a filler so s2 lands on b2 (rank 2 fallback).
         let mut rx_fill = h.submit(test_request(2, "p1", Some("sF"), Duration::from_secs(60)));
         match event(&mut rx_fill).await {
             SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
@@ -1058,11 +1074,52 @@ mod tests {
         h.complete(3, Completion::Ok); // affinity s2 -> b2
         h.complete(2, Completion::Ok); // b1 free again
 
-        // s2's next request: b1 (rank 1) is free, but affinity prefers b2.
+        // s2's next request: b1 (rank 1) is free again, so quality moves the
+        // chat back to the better-ranked node despite the b2 affinity hint.
         let mut rx = h.submit(test_request(4, "p1", Some("s2"), Duration::from_secs(60)));
         match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
+            other => panic!("expected rank order to win over affinity hint, got {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn quality_affinity_breaks_ties_within_best_rank() {
+        // Same-rank backends: the affinity hint decides between them, while
+        // a better rank always wins (tie-break only applies within the tier).
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 1)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+
+        // Occupy b1 (id tie-break winner) with a filler; sA lands on b2.
+        let mut rx_fill = h.submit(test_request(1, "p1", Some("sF"), Duration::from_secs(60)));
+        match event(&mut rx_fill).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut rx = h.submit(test_request(2, "p1", Some("sA"), Duration::from_secs(60)));
+        match event(&mut rx).await {
             SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
-            other => panic!("expected affinity target b2 over better-ranked b1, got {other:?}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        h.complete(2, Completion::Ok); // affinity sA -> b2
+        h.complete(1, Completion::Ok); // both free, same rank
+
+        // sA again: both same-rank and free -> affinity tie-break picks b2
+        // (without the hint, the id tie-break would pick b1).
+        let mut rx = h.submit(test_request(3, "p1", Some("sA"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("expected affinity tie-break within rank, got {other:?}"),
         }
         h.shutdown();
         sd.cancel();
