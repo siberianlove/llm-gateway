@@ -1,0 +1,59 @@
+//! OpenAI-compatible API layer (Phase 6): `/v1/models` and
+//! `/v1/chat/completions`, wired onto the scheduler actor.
+//!
+//! The API layer never holds scheduler state: every request goes through
+//! `SchedulerHandle::submit` and the `SubmitEvent` protocol (ADR-005/007).
+//! Queued streaming requests follow ADR-007 strategy A: the connection is
+//! held open until the scheduler dispatches a backend; no pseudo SSE events
+//! are emitted.
+
+pub mod chat;
+pub mod errors;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::{get, post};
+
+use crate::backend::BackendClient;
+use crate::config::GatewayConfig;
+use crate::scheduler::SchedulerHandle;
+
+/// Upstream connect timeout. Generations are long-lived, so no read timeout
+/// is applied; streaming backpressure handles stalls.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct AppState {
+    pub config: Arc<GatewayConfig>,
+    pub scheduler: SchedulerHandle,
+    pub backend: BackendClient,
+    next_request_id: AtomicU64,
+}
+
+impl AppState {
+    pub fn new(config: Arc<GatewayConfig>, scheduler: SchedulerHandle) -> Self {
+        Self {
+            config,
+            scheduler,
+            backend: BackendClient::new(UPSTREAM_CONNECT_TIMEOUT),
+            next_request_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Monotonic request IDs for the gateway lifetime (restart resets them;
+    /// in-memory state is documented as ephemeral, ADR-001).
+    pub fn next_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// The public API router. Only implemented, routable endpoints are
+/// registered (skill: never advertise unimplemented API surfaces).
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/models", get(chat::list_models))
+        .route("/v1/chat/completions", post(chat::chat_completions))
+        .with_state(Arc::new(state))
+}

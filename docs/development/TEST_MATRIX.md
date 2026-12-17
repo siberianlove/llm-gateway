@@ -20,6 +20,15 @@
 | Routing | balanced: composite score (quality/capacity/latency/affinity), deterministic | unit | PASS | policy tests: balanced_prefers_fast_free_node_at_equal_rank, balanced_affinity_wins_when_better_rank_node_is_busy_and_slow, balanced_quality_still_wins_over_affinity_when_much_better, balanced_never_selects_busy_node_even_with_affinity, missing_latency_samples_are_not_penalised |
 | Routing | throughput: most free capacity above floor, no overload of full best node | unit | PASS | policy tests: throughput_prefers_most_free_capacity_over_rank, throughput_capacity_tie_prefers_better_rank, throughput_full_best_node_is_excluded |
 | Routing | decisions deterministic (id tie-break, input-order independent) | unit | PASS | policy tests: decisions_are_deterministic, unhealthy_and_disabled_backends_are_never_eligible |
+| API | GET /v1/models lists profiles + aliases (routable ids only) | integration | PASS | api::chat::models_lists_profiles_and_aliases; smoke: 3 profiles + alias |
+| API | non-stream chat passthrough (body + usage preserved) | integration | PASS | api::chat::chat_non_stream_success_passthrough |
+| API | SSE passthrough preserves frames and `[DONE]` | integration | PASS | api::chat::chat_stream_passthrough_preserves_frames_and_done |
+| API | validation errors: bad JSON 400, unknown model 404, missing/empty messages 400 | integration | PASS | api::chat::chat_validation_errors |
+| API | upstream error status preserved with OpenAI envelope | integration | PASS | api::chat::chat_upstream_error_status_preserved |
+| API | queue full -> 429 + Retry-After | integration | PASS | api::chat::chat_queue_full_returns_429_with_retry_after |
+| API | one retry on connect failure, on a different backend (ADR-009) | integration | PASS | api::chat::retry_on_connect_failure_uses_different_backend; policy::avoid_excludes_failed_backends |
+| API | client disconnect cancels queued request and upstream stream | integration | PASS | api::chat::stream_client_disconnect_cancels_upstream; smoke: queued request cancelled on curl disconnect |
+| API | error envelope shapes + status/Retry-After mapping | unit | PASS | api::errors::statuses_and_retry_after; error::tests |
 | Sessions | same session has at most one active request | concurrency | PASS | scheduler::tests::same_session_serialized; queue::tests::select_skips_session_blocked_entries |
 | Sessions | no-session requests do not collide | unit | PASS | scheduler::tests::single_slot_race_no_double_reservation (all keyless); affinity::tests::extraction_empty_everywhere_is_none, normalization_rules, keyed_labels_are_stable_and_redacted |
 | Sessions | session-key precedence + normalization + redaction | unit | PASS | affinity::tests::extraction_precedence_configured_header_wins, extraction_falls_back_to_metadata, extraction_empty_everywhere_is_none |

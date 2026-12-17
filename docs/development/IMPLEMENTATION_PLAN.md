@@ -11,7 +11,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 3 | Backend client, health monitor, optional slots/metrics | DONE | 14 mock-upstream tests: transitions, backoff, recovery, optional metrics absence (WORK_LOG S2) |
 | 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | DONE | 30 scheduler/queue/affinity tests: race, session serialization, recovery, cancel, bounded, exactly-once, aging (WORK_LOG S3) |
 | 5 | Profile policies and scheduler | DONE | 19 policy/scheduler tests: rank order, spill+wait budget, floor, affinity tie-break, balanced/throughput scoring (WORK_LOG S4) |
-| 6 | OpenAI models + chat completions, SSE, disconnect handling | NOT STARTED | Streaming/non-streaming integration tests |
+| 6 | OpenAI models + chat completions, SSE, disconnect handling | DONE | 8 API integration tests + retry/disconnect/guards (WORK_LOG S5) |
 | 7 | Admin APIs, metrics, bounded activity | NOT STARTED | Snapshot consistency + privacy tests |
 | 8 | Embedded web UI | NOT STARTED | Active counts and total queue shown correctly |
 | 9 | Resilience, security, shutdown, docs | NOT STARTED | Failure/security/shutdown checks |
@@ -85,6 +85,9 @@ Requirement → module mapping:
 ### Phase 6 — OpenAI API and streaming proxy
 - Files: `src/api/chat.rs`, `src/api/errors.rs`, integration tests with mock axum upstream.
 - Exit: stream/non-stream passthrough, `[DONE]`, split reads, usage fields, upstream fail before/after commit, disconnect cancels upstream, 429 queue-full shape.
+
+
+- **DONE (WORK_LOG Session 5):** `src/api/{mod,errors,chat}.rs`; SSE passthrough + `[DONE]` preserved; `RequestGuard`/`StreamGuard` exactly-once lifecycle (ADR-016); one connection-level retry via `QueuedRequest::avoid` (ADR-009); queue-wait timeout enforced independently; release-binary smoke verified queuing/disconnect-cancellation/graceful-drain.
 
 ### Phase 7 — Admin APIs and observability
 - Files: `src/api/admin.rs`, `src/api/metrics.rs`, `src/state.rs`.

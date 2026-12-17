@@ -85,6 +85,9 @@ pub struct PolicyInput<'a> {
     /// When the request entered the queue; `None` for a fresh submission
     /// (treated as "just queued"). Drives the quality wait budget.
     pub queued_since: Option<Instant>,
+    /// Backends this request must not be routed to (ADR-009: connection-level
+    /// failures are retried on a *different* backend).
+    pub avoid: &'a [BackendId],
 }
 
 #[derive(Debug)]
@@ -106,6 +109,7 @@ pub fn eligible<'a>(inp: &PolicyInput<'a>) -> Vec<&'a BackendConfig> {
     inp.backends
         .iter()
         .filter(|b| inp.profile.targets.contains(&b.id) && b.enabled)
+        .filter(|b| !inp.avoid.contains(&b.id))
         .filter(|b| {
             inp.states
                 .get(&b.id)
@@ -440,6 +444,7 @@ mod tests {
             reservations,
             affinity,
             queued_since,
+            avoid: &[],
         }
     }
 
@@ -739,5 +744,40 @@ mod tests {
             PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn avoid_excludes_failed_backends() {
+        // ADR-009: a request that failed on b1 (connection level) must be
+        // retried on a different backend.
+        let bs = vec![backend("b1", 1, 1), backend("b2", 1, 1)];
+        let prof = profile(&["b1", "b2"], Strategy::Quality);
+        let states = states_with(&[("b1", NodeHealth::Healthy), ("b2", NodeHealth::Healthy)]);
+        let reservations = HashMap::new();
+        let mut inp = input(
+            Instant::now(),
+            &bs,
+            &prof,
+            &states,
+            &reservations,
+            None,
+            None,
+        );
+        // Without avoid: tie-break by id picks b1.
+        let selected = |o: PolicyOutcome| match o {
+            PolicyOutcome::Selected(d) => d,
+            other => panic!("expected a selection, got {other:?}"),
+        };
+        let d = selected(decide(&inp));
+        assert_eq!(d.backend_id, "b1");
+        // With b1 avoided: b2 wins.
+        let avoid_one = vec!["b1".to_string()];
+        inp.avoid = &avoid_one;
+        let d = selected(decide(&inp));
+        assert_eq!(d.backend_id, "b2");
+        // Avoiding everything: nothing dispatchable.
+        let avoid_all = vec!["b1".to_string(), "b2".to_string()];
+        inp.avoid = &avoid_all;
+        assert!(matches!(decide(&inp), PolicyOutcome::NothingDispatchable));
     }
 }

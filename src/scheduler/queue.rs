@@ -170,6 +170,24 @@ impl Queue {
         done
     }
 
+    /// Entries that exceeded the *queue wait* limit (`queue_wait_timeout`,
+    /// ADR-008) while still queued. Independent of the absolute request
+    /// deadline handled by `expired()`: a request must not sit in the queue
+    /// longer than the wait budget even when the total deadline is farther.
+    pub fn expire_wait_timeout(&mut self, now: Instant, limit: Duration) -> Vec<QueueEntry> {
+        let mut done = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        while let Some(e) = self.entries.pop_front() {
+            if now.duration_since(e.req.submitted_at) > limit {
+                done.push(e);
+            } else {
+                kept.push_back(e);
+            }
+        }
+        self.entries = kept;
+        done
+    }
+
     /// Snapshot of queue metadata for the dashboard (ids/profiles/labels).
     pub fn infos(&self, now: Instant) -> Vec<crate::types::QueueInfo> {
         self.entries
@@ -225,6 +243,7 @@ mod tests {
             stream: false,
             body: Arc::new(serde_json::json!({})),
             priority,
+            avoid: Vec::new(),
             reply: None,
         })
     }

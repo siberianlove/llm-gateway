@@ -36,7 +36,7 @@ use crate::types::{
 
 use affinity::AffinityMap;
 use policy::PolicyDecision;
-use queue::{BackendSel, Queue};
+use queue::{BackendSel, Queue, QueueEntry};
 
 /// Default affinity TTL. The skill requires a TTL; making it configurable is
 /// deferred (recorded in WORK_LOG). Restart loses affinity by design.
@@ -106,6 +106,7 @@ fn select_backend(
     session: Option<&str>,
     now: Instant,
     queued_since: Option<Instant>,
+    avoid: &[BackendId],
 ) -> Option<PolicyDecision> {
     let aff = session.and_then(|s| affinity.get(s, now).cloned());
     let input = policy::PolicyInput {
@@ -116,6 +117,7 @@ fn select_backend(
         reservations,
         affinity: aff.as_ref(),
         queued_since,
+        avoid,
     };
     match policy::decide(&input) {
         policy::PolicyOutcome::Selected(d) => Some(d),
@@ -195,6 +197,7 @@ impl Scheduler {
             req.session.as_deref(),
             Instant::now(),
             Some(req.submitted_at),
+            &req.avoid,
         )?;
         debug!(
             request_id = req.id,
@@ -255,6 +258,7 @@ impl Scheduler {
             reservations: &self.reservations,
             affinity: aff.as_ref(),
             queued_since: Some(req.submitted_at),
+            avoid: &req.avoid,
         };
         match policy::decide(&input) {
             // Defensive: decide said dispatchable but the caller queued it.
@@ -418,21 +422,34 @@ impl Scheduler {
 
     fn enforce_deadlines(&mut self) {
         let now = Instant::now();
-        for mut entry in self.queue.expired(now) {
-            if let Some(tx) = entry.req.reply.take() {
-                let _ = tx.send(SubmitEvent::TimedOut);
-            }
-            self.push_activity(ActivityEntry {
-                request_id: entry.req.id,
-                profile: entry.req.profile.clone(),
-                backend: None,
-                session_label: entry.req.session.as_deref().map(affinity::redacted_label),
-                state: RequestState::TimedOut,
-                queued_ms: now.duration_since(entry.enqueued_at).as_millis() as u64,
-                total_ms: now.duration_since(entry.req.submitted_at).as_millis() as u64,
-            });
-            warn!(request_id = entry.req.id, "queued request timed out");
+        for entry in self.queue.expired(now) {
+            self.expire_queued(entry, now);
         }
+        // Independent queue-wait limit (ADR-008): waiting in the queue is
+        // capped by `queue_wait_timeout` even when the total request
+        // deadline is farther out.
+        let wait_limit = self.config.defaults.queue_wait_timeout;
+        for entry in self.queue.expire_wait_timeout(now, wait_limit) {
+            self.expire_queued(entry, now);
+        }
+    }
+
+    /// Emit the terminal `TimedOut` event and activity entry for a queued
+    /// request that exceeded its wait budget.
+    fn expire_queued(&mut self, mut entry: QueueEntry, now: Instant) {
+        if let Some(tx) = entry.req.reply.take() {
+            let _ = tx.send(SubmitEvent::TimedOut);
+        }
+        self.push_activity(ActivityEntry {
+            request_id: entry.req.id,
+            profile: entry.req.profile.clone(),
+            backend: None,
+            session_label: entry.req.session.as_deref().map(affinity::redacted_label),
+            state: RequestState::TimedOut,
+            queued_ms: now.duration_since(entry.enqueued_at).as_millis() as u64,
+            total_ms: now.duration_since(entry.req.submitted_at).as_millis() as u64,
+        });
+        warn!(request_id = entry.req.id, "queued request timed out");
     }
 
     /// Try to dispatch as many queued requests as current state allows.
@@ -464,6 +481,7 @@ impl Scheduler {
                         req.session.as_deref(),
                         now,
                         Some(req.submitted_at),
+                        &req.avoid,
                     )?;
                     debug!(
                         request_id = req.id,
@@ -752,6 +770,7 @@ mod tests {
             stream: false,
             body: Arc::new(serde_json::json!({"model": profile})),
             priority: 0,
+            avoid: Vec::new(),
             reply: None,
         })
     }

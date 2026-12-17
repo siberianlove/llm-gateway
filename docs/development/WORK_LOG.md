@@ -160,3 +160,41 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - `WaitReason` is computed at enqueue time; a queued request's reason can go stale as node state changes (queue view refresh in Phase 7 can recompute).
 
 **Next action:** Phase 6 — OpenAI Chat Completions API: `/v1/models`, `/v1/chat/completions` (non-stream + SSE passthrough via `BackendClient`), request validation, queued-stream behavior per ADR-007 (hold until `SubmitEvent::Dispatched`), disconnect cancellation, OpenAI error shapes; integration tests with mock axum upstreams.
+
+## Session 5, 2026-12-17 — Phase 6 complete
+
+**Scope:** OpenAI Chat Completions API and streaming proxy (IMPLEMENTATION_PLAN Phase 6).
+
+**Files added/changed**
+- `src/api/mod.rs` (new): `AppState` (config + scheduler handle + shared `BackendClient` + request-id counter) and the API router. Only implemented endpoints are registered.
+- `src/api/errors.rs` (new): `GatewayError` → OpenAI envelope mapping. Status rules: validation 400, unknown model 404, queue-full / session-pending-limit 429 (+`Retry-After`), shutting-down 503 (+`Retry-After: 5`), timeouts 504, upstream statuses preserved when 4xx/5xx, unreachable/internal 502/500.
+- `src/api/chat.rs` (new): `/v1/models` (profile ids + sorted aliases, deterministic) and `/v1/chat/completions`:
+  - validation: JSON parse, `model` (resolved via profile/alias), non-empty `messages`, boolean `stream`;
+  - session key via ADR-006 precedence (no session → no affinity/serialization);
+  - submit → `wait_for_backend` (ADR-007 strategy A: queued requests hold the connection until `Dispatched`, no pseudo events);
+  - SSE passthrough: `StreamGuard` reports `Completion::Ok` on clean end, `Err` on mid-stream failure (stream terminated, never retried after commit), `Cancelled` on client disconnect;
+  - non-stream: bounded by `total_request_timeout`;
+  - retry (ADR-009): exactly one, connection-level failures only, before commit, onto a *different* backend via the new `QueuedRequest::avoid` list;
+  - `RequestGuard` (Drop-based): client disconnect while queued → `scheduler.cancel`; while assigned → reservation released (`Completion::Cancelled`). Exactly-once release preserved (duplicates are no-ops in the actor).
+- `src/types.rs`: `QueuedRequest.avoid: Vec<BackendId>`.
+- `src/scheduler/policy.rs`: `PolicyInput.avoid`, `eligible()` excludes avoided backends; new test `avoid_excludes_failed_backends`.
+- `src/scheduler/mod.rs`: `select_backend`/`wait_reason` pass `avoid`; queue-wait timeout enforced independently of the total deadline (`Queue::expire_wait_timeout` + `Scheduler::expire_queued`, ADR-008).
+- `src/error.rs`: `GatewayError::SessionPendingLimit { retry_after_secs }` (429, code `session_pending_limit`).
+- `src/main.rs`: full wiring — monitor + scheduler spawned with one cancellation token; graceful shutdown drains (cancel token → bounded wait `shutdown_grace` → joins); healthz + API router + 501 fallback for unimplemented routes.
+
+**Verification**
+- `cargo test` → 96 passed, 0 failed (+10: 8 API integration tests on real HTTP servers with mock upstreams, 1 policy `avoid` test, 1 error-mapping test).
+- Notable integration tests: SSE passthrough preserves frames + `[DONE]`; upstream 500 status preserved with envelope; queue-full → 429 + `Retry-After`; **stream client disconnect cancels upstream** (mock stream Drop observed); retry on connect failure lands on the other backend.
+- `cargo clippy --all-targets --all-features -- -D warnings` → 0; `cargo fmt --check` → clean.
+- Release binary smoke: `/healthz` ok; `/v1/models` lists 3 profiles + alias; unknown model 404; bad JSON 400; missing messages 400; chat with all backends down **holds the connection** (queues, no fast error); curl disconnect cancelled the queued request (guard observed in logs); unimplemented route → 501; SIGTERM → drain → clean stop.
+
+**Decisions / deviations**
+- `RequestGuard`/`StreamGuard` Drop semantics chosen over explicit cleanup paths: axum drops the handler future on client disconnect, so guards are the only reliable cancellation hook (ADR-016).
+- Retry reuses the scheduler (fresh `QueuedRequest` with `avoid`), so a retried request re-enters the queue under normal fairness rules instead of bypassing it.
+- Streaming responses have no total-request deadline for now (client-driven, backpressure applies); tracked for Phase 9 timeout matrix.
+
+**Risks / notes**
+- `SessionPendingLimit` rejection maps to 429 with a fixed 5s retry hint; per-config value can follow in Phase 7.
+- Admin/dashboard endpoints still 501 (Phase 7).
+
+**Next action:** Phase 7 — dashboard + admin API: `/admin/*` (status, queue, activity, config dump without secrets), bearer-token auth, SSE-free JSON snapshots, UI scaffolding per ADR-014.

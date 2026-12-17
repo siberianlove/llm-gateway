@@ -1,13 +1,15 @@
 //! llm-gateway — OpenAI-compatible gateway in front of multiple llama.cpp nodes.
 //!
-//! Phase 2 skeleton: CLI (--config / --check-config / --version), validated
-//! YAML config, minimal server with /healthz and graceful shutdown.
-//! OpenAI API endpoints arrive in Phase 6.
+//! Phase 6: full wiring — config validation, node monitor, scheduler actor,
+//! OpenAI API (`/v1/models`, `/v1/chat/completions`), graceful shutdown with
+//! bounded drain. Unimplemented routes keep the 501 placeholder (never
+//! advertised).
 
 // Phased build: config/error/scheduler items are consumed by later phases
 // (backend, scheduler, API, admin). Remove this in Phase 10 final verification.
 #![allow(dead_code)]
 
+mod api;
 mod backend;
 mod config;
 mod error;
@@ -19,14 +21,14 @@ mod types;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
 use clap::Parser;
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use config::{GatewayConfig, RawConfig};
 
@@ -99,30 +101,51 @@ async fn main() {
     }
 }
 
-struct ServerState {
-    config: GatewayConfig,
-    shutdown_tx: watch::Sender<bool>,
-}
-
 async fn run(cfg: GatewayConfig) -> Result<(), String> {
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = Arc::new(ServerState {
-        config: cfg,
-        shutdown_tx,
-    });
+    let config = Arc::new(cfg);
+    let bind = config.server.bind;
+    let grace = config.server.shutdown_grace;
 
-    let bind = state.config.server.bind;
-    let grace = state.config.server.shutdown_grace.as_secs();
+    // Node monitor (health probes) + scheduler actor share one cancellation
+    // token; the token also drives the graceful drain.
+    let shutdown = CancellationToken::new();
+    let ids: Vec<String> = config.backends.iter().map(|b| b.id.clone()).collect();
+    let states = monitor::NodeStates::new(&ids);
+    let targets = config
+        .backends
+        .iter()
+        .map(|b| monitor::MonitorTarget {
+            backend: b.clone(),
+            probe_interval: b.health.probe_interval,
+        })
+        .collect();
+    let monitor_join = monitor::spawn_monitor(
+        targets,
+        states.clone(),
+        reqwest::Client::new(),
+        shutdown.clone(),
+    );
+    let (scheduler_handle, scheduler_join) = scheduler::spawn(
+        config.clone(),
+        states,
+        shutdown.clone(),
+        Duration::from_millis(100),
+    );
+
+    let app_state = api::AppState::new(config.clone(), scheduler_handle);
     let app = Router::new()
         .route("/healthz", get(healthz))
-        .fallback(not_implemented)
-        .with_state(state);
+        .merge(api::router(app_state))
+        .fallback(not_implemented);
 
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("cannot bind {bind}: {e}"))?;
     tracing::info!("listening on {bind}");
 
+    let sched_join = Some(scheduler_join);
+    let monitor_join = Some(monitor_join);
+    let shutdown2 = shutdown.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let ctrl_c = async {
@@ -143,9 +166,21 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
             tokio::select! {
                 _ = ctrl_c => {},
                 _ = terminate => {},
-                _ = shutdown_rx.changed() => {},
             }
-            tracing::info!("shutdown signal received; draining (grace {grace}s)");
+            tracing::info!("shutdown signal received; draining");
+            // Stop accepting new work: the scheduler cancels its queued
+            // backlog and refuses new submissions; the monitor stops probing.
+            shutdown2.cancel();
+            // Bounded drain: wait up to the configured grace for the actor
+            // to finish; in-flight upstream calls are cancelled via their
+            // request guards once axum closes the connections.
+            if let Some(j) = sched_join {
+                let _ = tokio::time::timeout(grace, j).await;
+            }
+            if let Some(j) = monitor_join {
+                let _ = tokio::time::timeout(Duration::from_secs(1), j).await;
+            }
+            tracing::info!("drain complete");
         })
         .await
         .map_err(|e| format!("server error: {e}"))?;
@@ -154,11 +189,11 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
     Ok(())
 }
 
-async fn healthz(State(_state): State<Arc<ServerState>>) -> impl IntoResponse {
+async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
-/// Placeholder for endpoints not implemented yet (Phase 6+). We never
+/// Placeholder for endpoints not implemented yet (Phase 7+). We never
 /// advertise unimplemented API surfaces.
 async fn not_implemented() -> impl IntoResponse {
     let err = error::GatewayError::Internal {

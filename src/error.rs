@@ -55,6 +55,9 @@ pub enum GatewayError {
     ModelNotFound { model: String },
     /// Global queue is full; retryable.
     QueueFull { retry_after_secs: u64 },
+    /// Too many pending requests for one session (`max_per_session_pending`);
+    /// retryable with backoff.
+    SessionPendingLimit { retry_after_secs: u64 },
     /// Gateway is shutting down; retryable.
     ShuttingDown,
     /// Queue wait or total request timeout expired.
@@ -96,6 +99,13 @@ impl GatewayError {
                 "server_error",
             )
             .with_code("queue_full"),
+            GatewayError::SessionPendingLimit { retry_after_secs } => ApiError::new(
+                format!(
+                    "Too many pending requests for this session; retry after {retry_after_secs}s"
+                ),
+                "server_error",
+            )
+            .with_code("session_pending_limit"),
             GatewayError::ShuttingDown => ApiError::new(
                 "The gateway is shutting down; new requests are not accepted",
                 "server_error",
@@ -135,6 +145,7 @@ impl GatewayError {
         matches!(
             self,
             GatewayError::QueueFull { .. }
+                | GatewayError::SessionPendingLimit { .. }
                 | GatewayError::ShuttingDown
                 | GatewayError::Timeout { .. }
                 | GatewayError::UpstreamUnreachable { .. }

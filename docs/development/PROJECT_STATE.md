@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `6 — OpenAI Chat Completions and streaming proxy`
-- Last updated: `2026-12-17 20:15 +05`
+- Current phase: `7 — Dashboard and admin API`
+- Last updated: `2026-12-17 20:45 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -31,8 +31,9 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 3: `src/backend.rs` (BackendClient: JSON chat + SSE byte passthrough, cancellation, header allowlist, error mapping), `src/monitor.rs` (health probe with backoff, failure/recovery thresholds, optional /slots + /metrics that never affect health, Prometheus parser), `src/testutil.rs` mock upstream helper. 14 new tests; total 37 passed.
   - Phase 4: `src/types.rs` (request state machine, SubmitEvent protocol, bounded activity ring), `src/scheduler/affinity.rs` (session-key precedence per ADR-006, normalization, keyed digest, TTL map), `src/scheduler/queue.rs` (bounded FIFO with priority + aging, per-session cap, deadline sweep), `src/scheduler/mod.rs` (single-owner actor: mpsc commands, atomic reservations, session gate, affinity, activity ring, shutdown drain; SubmitEvent channel: acceptance + terminal events per ADR-005/007). 30 new tests; total 67 passed. Deterministic concurrency tests prove: no double reservation under race, same-session serialization, queue recovery after node health change, cancel removal, bounded queue rejection (429 semantics), exactly-once reservation release, starvation-free aging, affinity as tie-breaker that never pins a busy backend.
   - Phase 5: `src/scheduler/policy.rs` — pure per-strategy selectors (quality/balanced/throughput) with documented semantics and weights, `PolicyDecision` reason/score for diagnostics, fake-clock-friendly `PolicyInput`; wired into the actor (`select_backend` delegation, decision logging, `WaitReason::QualityWait`). 19 new tests; total 86 passed. Exit gate proven: quality ranking honored, busy preferred node spills (wait budget + fallback), quality floor respected, affinity never blocks useful capacity (tie-break only), balanced/throughput scoring deterministic.
+  - Phase 6: `src/api/{mod,errors,chat}.rs` — OpenAI API surface: `/v1/models` (profiles + aliases), `/v1/chat/completions` (validation, ADR-006 session extraction, ADR-007 strategy-A queued wait, SSE byte passthrough with `[DONE]` preserved, `RequestGuard`/`StreamGuard` exactly-once lifecycle, one connection-level retry onto a different backend via `QueuedRequest::avoid`, OpenAI error envelopes with `Retry-After`). Scheduler: independent queue-wait timeout enforcement (`Queue::expire_wait_timeout`). `main.rs` fully wired (monitor + scheduler + API + graceful drain). 10 new tests; total 96 passed. Real-server smoke: queuing holds, client-disconnect cancels queued request, SIGTERM drains cleanly.
 - Verification run:
-  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 86 passed, 0 failed — all OK; see WORK_LOG Session 4.
+  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 96 passed, 0 failed — all OK; see WORK_LOG Session 5.
 - Known gaps / blockers:
   - No reachable llama.cpp node right now (skill example IPs unresponsive, no local llama-server). Real-node smoke deferred to Phase 10 manual checklist; automated tests use mock upstreams.
   - reqwest 0.13 streaming verified at client level only; SSE edge cases (split frames, backpressure) land in Phase 6.
@@ -41,11 +42,11 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 6: OpenAI API surface — `/v1/models` (profile IDs + alias, only routable IDs), `/v1/chat/completions` non-stream + SSE passthrough via `BackendClient`, queued-stream behavior per ADR-007 (hold connection until `SubmitEvent::Dispatched`), client-disconnect cancellation, OpenAI error shapes; integration tests against mock axum upstreams.
+3. Continue with Phase 7: dashboard + admin API — `/admin/status` (node health, reservations, queue, activity ring), bearer-token auth (ADR-011), JSON snapshots (read-only per invariant 9), UI scaffolding per ADR-014. The `SchedulerHandle::snapshot()` API already exists; admin routes need auth middleware + secret-free config rendering.
 
 ## Next action
 
-`Phase 6: OpenAI Chat Completions and streaming proxy (/v1/models, /v1/chat/completions, SSE passthrough, disconnect cancellation, error shapes).`
+`Phase 7: dashboard and admin API (/admin/* status endpoints, bearer auth, read-only snapshots, UI scaffolding).`
 
 ## Risks / assumptions to verify
 

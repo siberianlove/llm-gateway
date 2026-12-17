@@ -78,6 +78,10 @@ pub struct QueuedRequest {
     pub body: std::sync::Arc<Value>,
     /// Configured bounded priority tie-breaker (profile `queue_priority`).
     pub priority: i32,
+    /// Backends that failed at the connection level during this request's
+    /// lifetime (ADR-009 retry: never retry onto the same backend). The
+    /// selection policies exclude them.
+    pub avoid: Vec<BackendId>,
     /// Event channel owned by the submitter. The scheduler sends the
     /// acceptance decision first, then (for queued requests) exactly one
     /// terminal scheduling event: `Dispatched`, `Cancelled`, or `TimedOut`.

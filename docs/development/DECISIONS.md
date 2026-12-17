@@ -136,3 +136,13 @@ Append decisions. Never erase superseded decisions; mark them superseded and lin
   - Affinity is a hint everywhere: tie-break (quality/throughput) or bounded score bonus (balanced). It never selects a busy/unhealthy node and never outweighs a materially better alternative.
 - **Consequences:** Phase-4 behavior "affinity beats rank" is superseded: under quality, a free better-ranked backend now wins over the affinity hint (documented; test rewritten). Decision reason/score are logged per dispatch for diagnostics (`PolicyReason`).
 - **Verification:** 18 policy unit tests (synthetic states, injected `Instant`s) + scheduler integration tests; see TEST_MATRIX routing rows.
+
+## ADR-016: Guard-based request lifecycle at the HTTP boundary (Phase 6)
+
+- **Context:** The API layer must guarantee the scheduler invariants (exactly-once reservation release; no leaked queued entries) across every exit path, including client disconnects. axum/hyper cancel the handler future when the client goes away, so cleanup code after an `.await` may never run.
+- **Decision:** Two Drop guards own the lifecycle side-effects:
+  - `RequestGuard` (handler scope): phase `Queued` → drop calls `scheduler.cancel(id)` (removes from queue); phase `Assigned` → drop calls `scheduler.complete(id, Cancelled)` (releases the reservation) and cancels the request token; phase `Done` → no-op (caller already reported).
+  - `StreamGuard` (response body scope): clean stream end → `complete(Ok)`; mid-stream upstream error → `complete(Err)` + terminated downstream stream (never retried after commit); drop before end (client disconnect) → `complete(Cancelled)` + upstream connection dropped.
+  Duplicates are harmless: the actor's `handle_complete` is idempotent for unknown ids (Phase 4 invariant test).
+- **Consequences:** No explicit cleanup branches in the handler; retry path swaps the guard's id (`set_queued`) so disconnects during a retry remain covered. Retried requests re-enter the global queue (fairness preserved) with the failed backend in `QueuedRequest::avoid` (ADR-009 "different backend").
+- **Verification:** `stream_client_disconnect_cancels_upstream` integration test; release-binary smoke observed `queued request cancelled` on client disconnect.
