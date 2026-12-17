@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `3 — Backend client and health monitor`
-- Last updated: `2026-12-17 17:50 +05`
+- Current phase: `4 — Request lifecycle, session registry, and queue`
+- Last updated: `2026-12-17 18:30 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -28,21 +28,22 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 0: repo discovered (empty new repo), toolchain confirmed (rustc 1.100.1 stable, macOS arm64), crate baseline built, checkpoint docs initialized, crate versions verified (ADR-013: serde_yaml_ng, not deprecated serde_yaml).
   - Phase 1: architecture frozen — ADR-001..ADR-014 written; requirement→module→acceptance mapping in `IMPLEMENTATION_PLAN.md`.
   - Phase 2: crate skeleton, validated YAML config (23 unit tests), OpenAI error taxonomy, CLI (--config/--check-config/--version), sample config, server skeleton with /healthz + graceful shutdown. fmt/clippy/test green; binary smoke-tested.
+  - Phase 3: `src/backend.rs` (BackendClient: JSON chat + SSE byte passthrough, cancellation, header allowlist, error mapping), `src/monitor.rs` (health probe with backoff, failure/recovery thresholds, optional /slots + /metrics that never affect health, Prometheus parser), `src/testutil.rs` mock upstream helper. 14 new tests; total 37 passed.
 - Verification run:
-  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test` (23 passed) — all OK; see WORK_LOG.
+  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 37 passed, 0 failed — all OK; see WORK_LOG Session 2.
 - Known gaps / blockers:
   - No reachable llama.cpp node right now (skill example IPs unresponsive, no local llama-server). Real-node smoke deferred to Phase 10 manual checklist; automated tests use mock upstreams.
-  - reqwest 0.13 is recent; streaming API surface to be double-checked against docs in Phase 3/6.
+  - reqwest 0.13 streaming verified at client level only; SSE edge cases (split frames, backpressure) land in Phase 6.
 
 ## Exact resume instructions
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 3: `src/backend.rs` (upstream client + streaming + header allowlist) and `src/monitor.rs` (health probe with backoff, optional slots/metrics); mock axum upstream tests; exit gate per plan.
+3. Continue with Phase 4: request state machine, bounded global queue (timeouts, fairness/aging), session affinity map with TTL + per-session serialization, RAII slot reservation; deterministic concurrency tests per the plan's Phase 4 exit gate.
 
 ## Next action
 
-`Phase 3: backend client + health monitor.`
+`Phase 4: request lifecycle, session registry, and queue.`
 
 ## Risks / assumptions to verify
 

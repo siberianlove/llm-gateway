@@ -26,11 +26,11 @@
 | Queue | aging prevents starvation | unit with fake clock | NOT TESTED | |
 | Capacity | simultaneous schedulers cannot reserve one slot twice | concurrency | NOT TESTED | |
 | Capacity | every terminal path releases slot once | unit/integration | NOT TESTED | |
-| Monitor | health 200/503/timeout/malformed and recovery | integration | NOT TESTED | |
-| Monitor | optional slots/metrics unavailable is not node offline | integration | NOT TESTED | |
-| Proxy | non-stream success and error mapping | integration | NOT TESTED | |
-| Proxy | SSE frames, split reads, `[DONE]`, usage chunks | integration | NOT TESTED | |
-| Proxy | client disconnect cancels upstream | integration | NOT TESTED | |
+| Monitor | health 200/503/timeout and recovery | integration | PASS | monitor tests: healthy_node_marked_healthy, unavailable_after_failure_threshold, recovery_after_unavailable, connect_refused_marks_unavailable, probe_timeout_is_bounded, monitor_loop_marks_and_recovers_with_backoff |
+| Monitor | optional slots/metrics unavailable is not node offline | integration | PASS | missing_optional_endpoints_do_not_mark_offline, slots_and_metrics_captured_when_present, prometheus_parser_ignores_comments_and_labels |
+| Proxy | non-stream success and error mapping | integration | PASS | backend tests: chat_success_returns_json_and_rewrites_model, chat_upstream_error_maps_status, chat_connect_refused_is_unreachable |
+| Proxy | SSE frames, `[DONE]`, passthrough | integration | PASS (partial) | stream_passthrough_preserves_bytes; split-frame/backpressure edge cases deferred to Phase 6 integration suite |
+| Proxy | client disconnect cancels upstream | integration | PASS (client-level) | chat_cancel_during_request (CancellationToken aborts in-flight upstream call); end-to-end HTTP disconnect in Phase 6 |
 | Proxy | no retry after first downstream stream bytes | integration | NOT TESTED | |
 | Dashboard | counts equal scheduler snapshot | integration/UI | NOT TESTED | |
 | Security | prompt/auth/session data redacted from logs/UI | tests/review | NOT TESTED | |

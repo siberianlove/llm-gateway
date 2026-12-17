@@ -68,3 +68,33 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 
 ### Exact next action
 - `Phase 3: src/backend.rs (upstream client, streaming, allowlist headers) + src/monitor.rs (health probe with backoff, optional slots/metrics) + mock upstream tests.`
+
+---
+
+## Session 2, 2026-12-17 — Phase 3 complete
+
+### What was done
+- `src/backend.rs`: `BackendClient` (shared reqwest client, connect/read timeouts), `chat()` (JSON completion with model-ID rewrite to upstream name, error mapping to `GatewayError::Upstream/UpstreamUnreachable/Cancelled`), `chat_stream()` (returns `BackendStream` with `into_bytes()` SSE byte passthrough, cancellation-aware via `CancellationToken`), upstream header allowlist (no client header forwarding), request/response logging without prompt bodies.
+- `src/monitor.rs`: `NodeStates` (snapshot store), `NodeHealth` (Healthy/Degraded/Unavailable), `probe_once` (GET health endpoint, short timeouts, bounded), optional `/slots` + `/metrics` observation that never affects health on absence/malformed data, Prometheus text parser (comments/labels), exponential backoff on failures, `recovery_threshold`/`failure_threshold` transitions, `spawn_monitor` loop tied to shutdown token.
+- `src/testutil.rs`: `spawn_mock(app)` axum mock-upstream helper for deterministic tests.
+- `src/main.rs`: registered `mod backend; mod monitor;` + testutil.
+
+### Fixes found during build (recorded for future phases)
+- axum 0.8: closure handlers are not `Handler`s — use named `async fn` handlers; raw `serde_json::Value` is not an extractor, wrap in `Json<T>`.
+- reqwest `Response::bytes_stream()` items need explicit error annotation when fed to `Body::from_stream`.
+- `AtomicBool` is not `Clone` — use `Arc<AtomicBool>` in mock handlers.
+- LSP reports spurious "async fn not permitted in Rust 2015" errors; ignore — `cargo` with edition 2024 is the source of truth.
+
+### Verification
+- Commands: `cargo fmt`, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`.
+- Results: fmt OK; clippy 0 warnings/errors; `cargo test` → **37 passed, 0 failed** (21 config, 2 error, 5 backend client, 9 monitor).
+
+### Decisions / deviations
+- No new ADRs. Deviation: health probe treats non-2xx as failure count (503 = loading/unavailable), consistent with ADR-010.
+
+### Remaining issues
+- Blockers: none.
+- Risks: reqwest 0.13 streaming verified only at client level; full SSE edge cases (split frames, backpressure) land in Phase 6.
+
+### Exact next action
+- `Phase 4 (per IMPLEMENTATION_PLAN): src/types.rs (request state machine), src/scheduler/{mod,queue,affinity}.rs — bounded global queue (timeouts, fairness/aging), session affinity map with TTL + per-session serialization, RAII slot reservation; deterministic concurrency tests per Phase 4 exit gate.`

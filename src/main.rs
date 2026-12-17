@@ -8,8 +8,12 @@
 // (backend, scheduler, API, admin). Remove this in Phase 10 final verification.
 #![allow(dead_code)]
 
+mod backend;
 mod config;
 mod error;
+mod monitor;
+#[cfg(test)]
+mod testutil;
 
 use std::path::PathBuf;
 use std::sync::Arc;

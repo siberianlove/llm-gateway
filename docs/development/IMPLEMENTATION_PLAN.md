@@ -7,8 +7,8 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 |---|---|---|---|
 | 0 | Repository discovery, toolchain, llama.cpp version/endpoints, baseline, checkpoint docs | DONE | Repo map + baseline commands/results (below) |
 | 1 | Requirements, architecture, API contract, ADRs, UI wireframe | DONE | All requirements mapped to modules/tests (below + DECISIONS.md) |
-| 2 | Rust skeleton, validated YAML config, CLI | NOT STARTED | Config tests + fmt/clippy/test |
-| 3 | Backend client, health monitor, optional slots/metrics | NOT STARTED | Mock monitor tests and recovery behavior |
+| 2 | Rust skeleton, validated YAML config, CLI | DONE | Config tests (21) + fmt/clippy/test green; binary smoke (WORK_LOG S1) |
+| 3 | Backend client, health monitor, optional slots/metrics | DONE | 14 mock-upstream tests: transitions, backoff, recovery, optional metrics absence (WORK_LOG S2) |
 | 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | NOT STARTED | Concurrency and lifecycle tests |
 | 5 | Profile policies and scheduler | NOT STARTED | Deterministic quality/balanced/throughput tests |
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | NOT STARTED | Streaming/non-streaming integration tests |
