@@ -83,8 +83,30 @@ impl Default for RawServer {
 pub struct RawAdmin {
     #[serde(default)]
     pub token: Option<String>,
+    /// Name of an environment variable carrying the admin token (used when
+    /// `token` is not set in YAML; skill example: `LLM_GATEWAY_ADMIN_TOKEN`).
+    #[serde(default)]
+    pub token_env: Option<String>,
     #[serde(default)]
     pub insecure_admin_exposure: bool,
+}
+
+/// Resolve the effective admin token: the YAML value wins; otherwise read
+/// the environment variable named by `admin.token_env`. Pure function for
+/// testability (no direct env access inside).
+fn resolve_admin_token(
+    yaml_token: Option<&str>,
+    env_name: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let t = yaml_token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = t {
+        return Some(t.to_string());
+    }
+    let name = env_name.map(str::trim).filter(|n| !n.is_empty())?;
+    lookup(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Deserialize)]
@@ -561,13 +583,11 @@ impl RawConfig {
         if self.server.request_body_limit_bytes < 1024 {
             errors.push("server.request_body_limit_bytes must be >= 1024".into());
         }
-        let admin_token = self
-            .admin
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string);
+        let admin_token = resolve_admin_token(
+            self.admin.token.as_deref(),
+            self.admin.token_env.as_deref(),
+            |name| std::env::var(name).ok(),
+        );
         if !bind.ip().is_loopback() && admin_token.is_none() && !self.admin.insecure_admin_exposure
         {
             errors.push(format!(
@@ -957,5 +977,39 @@ profiles:
         assert_eq!(cfg.backends.len(), 3);
         assert_eq!(cfg.profiles.len(), 3);
         assert!(cfg.resolve_profile("qwen4-35b-a3b").is_some());
+    }
+
+    #[test]
+    fn resolve_admin_token_precedence() {
+        let env = |name: &str| -> Option<String> {
+            match name {
+                "LLM_GATEWAY_ADMIN_TOKEN" => Some("from-env".into()),
+                "EMPTY_VAR" => Some("  ".into()),
+                _ => None,
+            }
+        };
+        // YAML wins over env.
+        assert_eq!(
+            resolve_admin_token(Some("from-yaml"), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            Some("from-yaml".into())
+        );
+        // Env fallback when YAML unset/empty.
+        assert_eq!(
+            resolve_admin_token(None, Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            Some("from-env".into())
+        );
+        assert_eq!(
+            resolve_admin_token(Some("  "), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            Some("from-env".into())
+        );
+        // Missing env var or empty value -> no token.
+        assert_eq!(resolve_admin_token(None, Some("UNSET_VAR"), env), None);
+        assert_eq!(resolve_admin_token(None, Some("EMPTY_VAR"), env), None);
+        assert_eq!(resolve_admin_token(None, None, env), None);
+        // Whitespace trimmed.
+        assert_eq!(
+            resolve_admin_token(Some(" tok "), None, env),
+            Some("tok".into())
+        );
     }
 }

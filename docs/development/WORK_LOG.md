@@ -198,3 +198,34 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - Admin/dashboard endpoints still 501 (Phase 7).
 
 **Next action:** Phase 7 — dashboard + admin API: `/admin/*` (status, queue, activity, config dump without secrets), bearer-token auth, SSE-free JSON snapshots, UI scaffolding per ADR-014.
+
+## Session 6, 2026-12-17 — Phase 7 complete
+
+**Scope:** Admin API + observability (IMPLEMENTATION_PLAN Phase 7): `/admin/*` status and sanitized config, Prometheus `/metrics`, bearer auth.
+
+**Files added/changed**
+- `src/api/admin.rs` (new):
+  - `GET /admin/status` — read-only snapshot (ADR-014): gateway version/bind/uptime, global active+queued, per-backend health/capacity/active (incl. offline nodes), queue view, bounded activity ring. Session references use the scheduler's redacted labels only.
+  - `GET /admin/config` — sanitized dump built from an explicit allowlist (same spirit as the ADR-010 header allowlist); `admin.token` is never rendered.
+  - `require_admin` middleware on the `/admin/*` + `/metrics` subtree (ADR-011/017): bearer token when configured (constant-time compare, case-insensitive `Bearer` scheme), loopback-only when no token is set; 401 + `WWW-Authenticate: Bearer` otherwise.
+- `src/api/metrics.rs` (new): Prometheus text format (v0.0.4) — `llm_gateway_requests_active`, `llm_gateway_queue_depth`, `llm_gateway_uptime_seconds`, per-backend `active/capacity/quality_rank/health` (health coded 0=unknown 1=healthy 2=unavailable 3=disabled).
+- `src/api/mod.rs`: `AppState.started_at`; admin subtree merged with the auth middleware layer.
+- `src/types.rs` + `src/monitor.rs`: `Serialize` derives (snake_case enums) for snapshot types.
+- `src/config.rs`: `admin.token_env` — env-var token source (YAML `token` wins); pure `resolve_admin_token()` + unit test; `examples/gateway.yaml` documents `token_env: "LLM_GATEWAY_ADMIN_TOKEN"`.
+
+**Verification**
+- `cargo test` → 102 passed, 0 failed (+6: auth 401/200 matrix, loopback-no-token, config dump never renders token, status matches scheduler under load (1 active + 1 queued observed live), Prometheus format, token precedence).
+- `cargo clippy --all-targets --all-features -- -D warnings` → 0; `cargo fmt --check` → clean.
+- Release-path smoke on the debug binary with `LLM_GATEWAY_ADMIN_TOKEN` set: no header → 401, wrong token → 401, correct token → 200 (status + config), `/metrics` protected, `/v1/models` stays open, config dump contains zero token occurrences.
+- Note: an early smoke round showed confusing auth results; root cause was a mistyped env token at launch (verified via temporary debug logging that `cfg_token`/`ct_eq` behaved correctly), not a code defect. Debug code removed before commit.
+
+**Decisions / deviations**
+- No-token admin access is allowed on loopback binds only (private-env default per ADR-011); non-loopback without a token is rejected at config validation unless `insecure_admin_exposure: true`.
+- Metrics are gateway-level gauges from the live snapshot; no request-count history in MVP (prom counters can follow if needed).
+- `src/state.rs` from the plan was not created: `AppState` already carries shared state; noted as a deviation.
+
+**Risks / notes**
+- Uptime resets on restart (in-memory state, ADR-001).
+- The UI dashboard remains Phase 8.
+
+**Next action:** Phase 8 — built-in dashboard UI (`/ui`): HTML/JS single page polling `/admin/status` + `/metrics`-style data, node cards with health/active/capacity, queue and activity views, behind the same bearer auth.

@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -19,7 +20,8 @@ pub type SessionKey = String;
 
 /// Lifecycle states of a gateway request. A request is in exactly one state
 /// at a time (architecture invariant 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RequestState {
     /// Accepted, waiting for a backend.
     Queued,
@@ -48,7 +50,8 @@ impl RequestState {
 }
 
 /// Why a request is waiting instead of dispatched. Surfaced in the dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WaitReason {
     /// No eligible backend currently has a free slot.
     NoCapacity,
@@ -146,7 +149,7 @@ pub enum Completion {
 
 /// Bounded recent-activity entry (dashboard/audit). Never contains prompt
 /// bodies or raw session ids (only redacted labels).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ActivityEntry {
     pub request_id: RequestId,
     pub profile: ProfileId,
@@ -158,7 +161,7 @@ pub struct ActivityEntry {
 }
 
 /// Read-only queue view for admin/dashboard snapshots.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct QueueInfo {
     pub request_id: RequestId,
     pub profile: ProfileId,
@@ -169,7 +172,7 @@ pub struct QueueInfo {
 }
 
 /// Read-only per-backend view for admin/dashboard snapshots.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BackendInfo {
     pub backend_id: BackendId,
     pub health: crate::monitor::NodeHealth,
@@ -181,7 +184,7 @@ pub struct BackendInfo {
 
 /// One consistent, immutable snapshot for dashboard/admin reads. Snapshots
 /// can never reserve or release capacity (architecture invariant 9).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub active: usize,
     pub queued: usize,

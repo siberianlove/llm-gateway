@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `7 — Dashboard and admin API`
-- Last updated: `2026-12-17 20:45 +05`
+- Current phase: `8 — Dashboard UI`
+- Last updated: `2026-12-17 21:15 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -32,8 +32,9 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 4: `src/types.rs` (request state machine, SubmitEvent protocol, bounded activity ring), `src/scheduler/affinity.rs` (session-key precedence per ADR-006, normalization, keyed digest, TTL map), `src/scheduler/queue.rs` (bounded FIFO with priority + aging, per-session cap, deadline sweep), `src/scheduler/mod.rs` (single-owner actor: mpsc commands, atomic reservations, session gate, affinity, activity ring, shutdown drain; SubmitEvent channel: acceptance + terminal events per ADR-005/007). 30 new tests; total 67 passed. Deterministic concurrency tests prove: no double reservation under race, same-session serialization, queue recovery after node health change, cancel removal, bounded queue rejection (429 semantics), exactly-once reservation release, starvation-free aging, affinity as tie-breaker that never pins a busy backend.
   - Phase 5: `src/scheduler/policy.rs` — pure per-strategy selectors (quality/balanced/throughput) with documented semantics and weights, `PolicyDecision` reason/score for diagnostics, fake-clock-friendly `PolicyInput`; wired into the actor (`select_backend` delegation, decision logging, `WaitReason::QualityWait`). 19 new tests; total 86 passed. Exit gate proven: quality ranking honored, busy preferred node spills (wait budget + fallback), quality floor respected, affinity never blocks useful capacity (tie-break only), balanced/throughput scoring deterministic.
   - Phase 6: `src/api/{mod,errors,chat}.rs` — OpenAI API surface: `/v1/models` (profiles + aliases), `/v1/chat/completions` (validation, ADR-006 session extraction, ADR-007 strategy-A queued wait, SSE byte passthrough with `[DONE]` preserved, `RequestGuard`/`StreamGuard` exactly-once lifecycle, one connection-level retry onto a different backend via `QueuedRequest::avoid`, OpenAI error envelopes with `Retry-After`). Scheduler: independent queue-wait timeout enforcement (`Queue::expire_wait_timeout`). `main.rs` fully wired (monitor + scheduler + API + graceful drain). 10 new tests; total 96 passed. Real-server smoke: queuing holds, client-disconnect cancels queued request, SIGTERM drains cleanly.
+  - Phase 7: `src/api/{admin,metrics}.rs` — admin API + observability: `GET /admin/status` (read-only ADR-014 snapshot), `GET /admin/config` (allowlisted sanitized dump, never renders the token), Prometheus `GET /metrics` (gauges: active/queued/uptime + per-backend active/capacity/rank/health), bearer-auth middleware on the admin subtree (ADR-017: YAML token or `admin.token_env` env var, constant-time compare; loopback-only when no token). `admin.token_env` + pure `resolve_admin_token` in config. 6 new tests; total 102 passed.
 - Verification run:
-  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 96 passed, 0 failed — all OK; see WORK_LOG Session 5.
+  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 102 passed, 0 failed — all OK; see WORK_LOG Session 6.
 - Known gaps / blockers:
   - No reachable llama.cpp node right now (skill example IPs unresponsive, no local llama-server). Real-node smoke deferred to Phase 10 manual checklist; automated tests use mock upstreams.
   - reqwest 0.13 streaming verified at client level only; SSE edge cases (split frames, backpressure) land in Phase 6.
@@ -42,11 +43,11 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 7: dashboard + admin API — `/admin/status` (node health, reservations, queue, activity ring), bearer-token auth (ADR-011), JSON snapshots (read-only per invariant 9), UI scaffolding per ADR-014. The `SchedulerHandle::snapshot()` API already exists; admin routes need auth middleware + secret-free config rendering.
+3. Continue with Phase 8: dashboard UI at `/ui` — single HTML page (served by the gateway, same process) polling `/admin/status`, node cards (health/active/capacity), queue + activity views, llama-swap-style layout per ADR-014 and the skill's ui-reference; protected by the same bearer auth as `/admin/*`.
 
 ## Next action
 
-`Phase 7: dashboard and admin API (/admin/* status endpoints, bearer auth, read-only snapshots, UI scaffolding).`
+`Phase 8: dashboard UI (/ui page over /admin/status data, bearer-protected, llama-swap-style).`
 
 ## Risks / assumptions to verify
 

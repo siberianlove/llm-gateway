@@ -29,6 +29,12 @@
 | API | one retry on connect failure, on a different backend (ADR-009) | integration | PASS | api::chat::retry_on_connect_failure_uses_different_backend; policy::avoid_excludes_failed_backends |
 | API | client disconnect cancels queued request and upstream stream | integration | PASS | api::chat::stream_client_disconnect_cancels_upstream; smoke: queued request cancelled on curl disconnect |
 | API | error envelope shapes + status/Retry-After mapping | unit | PASS | api::errors::statuses_and_retry_after; error::tests |
+| Admin | bearer auth: 401 no/wrong token, 200 correct (case-insensitive scheme) | integration | PASS | api::admin::admin_requires_bearer_when_token_set |
+| Admin | no-token admin allowed on loopback only | integration | PASS | api::admin::admin_loopback_without_token_is_allowed |
+| Admin | config dump never renders admin token (allowlist) | integration | PASS | api::admin::admin_config_dump_never_renders_token; smoke: 0 token occurrences |
+| Admin | status snapshot matches scheduler under load (1 active + 1 queued) | integration | PASS | api::admin::admin_status_matches_scheduler_under_load |
+| Metrics | Prometheus format + per-backend series | integration | PASS | api::admin::metrics_prometheus_format |
+| Config | admin token precedence: YAML > token_env env var; empty ignored | unit | PASS | config::resolve_admin_token_precedence |
 | Sessions | same session has at most one active request | concurrency | PASS | scheduler::tests::same_session_serialized; queue::tests::select_skips_session_blocked_entries |
 | Sessions | no-session requests do not collide | unit | PASS | scheduler::tests::single_slot_race_no_double_reservation (all keyless); affinity::tests::extraction_empty_everywhere_is_none, normalization_rules, keyed_labels_are_stable_and_redacted |
 | Sessions | session-key precedence + normalization + redaction | unit | PASS | affinity::tests::extraction_precedence_configured_header_wins, extraction_falls_back_to_metadata, extraction_empty_everywhere_is_none |

@@ -146,3 +146,13 @@ Append decisions. Never erase superseded decisions; mark them superseded and lin
   Duplicates are harmless: the actor's `handle_complete` is idempotent for unknown ids (Phase 4 invariant test).
 - **Consequences:** No explicit cleanup branches in the handler; retry path swaps the guard's id (`set_queued`) so disconnects during a retry remain covered. Retried requests re-enter the global queue (fairness preserved) with the failed backend in `QueuedRequest::avoid` (ADR-009 "different backend").
 - **Verification:** `stream_client_disconnect_cancels_upstream` integration test; release-binary smoke observed `queued request cancelled` on client disconnect.
+
+## ADR-017: Admin token resolution and loopback default (Phase 7)
+
+- **Context:** ADR-011 requires bearer auth on `/admin/*`, `/ui`, `/metrics`. Tokens should not live in YAML (plaintext on disk), but the private-env default (`bind: 127.0.0.1`) must stay zero-config usable.
+- **Decision:**
+  - Token sources, in precedence order: `admin.token` (YAML) → environment variable named by `admin.token_env` (example sets `LLM_GATEWAY_ADMIN_TOKEN`). Resolution is a pure function (`resolve_admin_token`) with a unit test; empty/whitespace values are ignored.
+  - No token configured → admin/metrics accessible only when `server.bind` is loopback; non-loopback binds without a token are rejected at config validation unless `insecure_admin_exposure: true`.
+  - Comparison is constant-time over the token bytes (length is not treated as secret); `Bearer` scheme matching is case-insensitive per RFC 7235.
+- **Consequences:** Zero-config loopback deployments work out of the box; token-based deployments keep secrets in the environment. The config dump endpoint never renders the token regardless of source.
+- **Verification:** `resolve_admin_token_precedence`, `admin_requires_bearer_when_token_set`, `admin_loopback_without_token_is_allowed`, `admin_config_dump_never_renders_token`; live smoke with env token (401/401/200 matrix, no token occurrence in dumps).

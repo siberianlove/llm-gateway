@@ -7,14 +7,17 @@
 //! held open until the scheduler dispatches a backend; no pseudo SSE events
 //! are emitted.
 
+pub mod admin;
 pub mod chat;
 pub mod errors;
+pub mod metrics;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::middleware;
 use axum::routing::{get, post};
 
 use crate::backend::BackendClient;
@@ -29,6 +32,8 @@ pub struct AppState {
     pub config: Arc<GatewayConfig>,
     pub scheduler: SchedulerHandle,
     pub backend: BackendClient,
+    /// Gateway start instant (uptime for /admin/status and /metrics).
+    pub started_at: Instant,
     next_request_id: AtomicU64,
 }
 
@@ -38,6 +43,7 @@ impl AppState {
             config,
             scheduler,
             backend: BackendClient::new(UPSTREAM_CONNECT_TIMEOUT),
+            started_at: Instant::now(),
             next_request_id: AtomicU64::new(1),
         }
     }
@@ -51,9 +57,23 @@ impl AppState {
 
 /// The public API router. Only implemented, routable endpoints are
 /// registered (skill: never advertise unimplemented API surfaces).
+///
+/// `/admin/*` and `/metrics` sit behind the bearer-auth middleware
+/// (ADR-011): token required when configured, loopback-only otherwise.
 pub fn router(state: AppState) -> Router {
+    let state = Arc::new(state);
+    let admin = Router::new()
+        .route("/admin/status", get(admin::status))
+        .route("/admin/config", get(admin::config_dump))
+        .route("/metrics", get(metrics::prometheus))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin::require_admin,
+        ))
+        .with_state(state.clone());
     Router::new()
         .route("/v1/models", get(chat::list_models))
         .route("/v1/chat/completions", post(chat::chat_completions))
-        .with_state(Arc::new(state))
+        .merge(admin)
+        .with_state(state)
 }

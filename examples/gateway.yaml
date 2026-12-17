@@ -12,7 +12,10 @@ server:
 admin:
   # Bearer token protecting /admin/*, /ui and /metrics.
   # Required if `bind` is not loopback, unless insecure_admin_exposure: true.
+  # `token` in YAML wins; otherwise `token_env` names an environment
+  # variable carrying the token (keeps secrets out of the config file).
   token: null
+  token_env: "LLM_GATEWAY_ADMIN_TOKEN"
 
 # Optional custom header name carrying a session/chat id (highest precedence).
 session_header: null

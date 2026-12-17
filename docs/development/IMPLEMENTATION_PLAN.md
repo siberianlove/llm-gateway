@@ -12,7 +12,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | DONE | 30 scheduler/queue/affinity tests: race, session serialization, recovery, cancel, bounded, exactly-once, aging (WORK_LOG S3) |
 | 5 | Profile policies and scheduler | DONE | 19 policy/scheduler tests: rank order, spill+wait budget, floor, affinity tie-break, balanced/throughput scoring (WORK_LOG S4) |
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | DONE | 8 API integration tests + retry/disconnect/guards (WORK_LOG S5) |
-| 7 | Admin APIs, metrics, bounded activity | NOT STARTED | Snapshot consistency + privacy tests |
+| 7 | Admin APIs, metrics, bounded activity | DONE | Snapshot consistency + privacy tests |
 | 8 | Embedded web UI | NOT STARTED | Active counts and total queue shown correctly |
 | 9 | Resilience, security, shutdown, docs | NOT STARTED | Failure/security/shutdown checks |
 | 10 | Full verification and handoff | NOT STARTED | Acceptance matrix and runnable instructions |
@@ -92,6 +92,9 @@ Requirement → module mapping:
 ### Phase 7 — Admin APIs and observability
 - Files: `src/api/admin.rs`, `src/api/metrics.rs`, `src/state.rs`.
 - Exit: snapshot matches scheduler under load; bounded lists; no prompt/token/session leakage.
+
+
+- **DONE (WORK_LOG Session 6):** `src/api/{admin,metrics}.rs`; `/admin/status`, `/admin/config` (allowlisted dump), Prometheus `/metrics`; bearer middleware (ADR-017: `admin.token_env`, constant-time compare, loopback default). Deviation: no `src/state.rs` — `AppState` suffices.
 
 ### Phase 8 — Embedded dashboard
 - Files: `src/ui.rs`, `ui/index.html` (single file, include_str!).

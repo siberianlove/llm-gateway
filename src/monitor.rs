@@ -23,7 +23,8 @@ const MAX_METRIC_SAMPLES: usize = 64;
 /// Upper bound for backoff between probes of a failing node.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeHealth {
     /// Not yet probed (or gateway just started).
     Unknown,
