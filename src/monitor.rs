@@ -118,6 +118,17 @@ impl NodeStates {
         self.inner.lock().await.get(id).cloned()
     }
 
+    /// Test hook: force a health state without running the monitor loop
+    /// (used by scheduler tests to simulate node recovery/failure).
+    #[cfg(test)]
+    pub(crate) async fn force_health(&self, id: &str, health: NodeHealth) {
+        let mut guard = self.inner.lock().await;
+        if let Some(state) = guard.get_mut(id) {
+            state.health = health;
+            state.last_checked_at = Some(SystemTime::now());
+        }
+    }
+
     async fn set(&self, id: &str, state: NodeState) {
         self.inner.lock().await.insert(id.to_string(), state);
     }

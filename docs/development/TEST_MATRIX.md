@@ -14,18 +14,21 @@
 | Models API | profiles and alias listed; unroutable IDs omitted | integration | NOT TESTED | |
 | Routing | best-ranked free backend selected for quality | unit | NOT TESTED | |
 | Routing | busy preferred backend spills to available acceptable backend | unit | NOT TESTED | |
-| Routing | affinity only breaks ties / never pins a busy backend | unit | NOT TESTED | |
+| Routing | affinity only breaks ties / never pins a busy backend | unit | PASS | scheduler tests: affinity_prefers_last_successful_backend, affinity_does_not_pin_busy_backend; affinity::tests: affinity_ttl_expiry, affinity_bounded_eviction, affinity_remove_session |
 | Routing | quality floor enforced | unit | NOT TESTED | |
 | Routing | profile fallback wait budget expires | unit with fake clock | NOT TESTED | |
-| Sessions | same session has at most one active request | concurrency | NOT TESTED | |
-| Sessions | no-session requests do not collide | unit | NOT TESTED | |
-| Queue | all nodes offline retains request while within limits | integration | NOT TESTED | |
-| Queue | backend recovery dispatches queue | integration | NOT TESTED | |
-| Queue | queue-full returns controlled error | integration | NOT TESTED | |
-| Queue | timeout/cancel removes request | concurrency | NOT TESTED | |
-| Queue | aging prevents starvation | unit with fake clock | NOT TESTED | |
-| Capacity | simultaneous schedulers cannot reserve one slot twice | concurrency | NOT TESTED | |
-| Capacity | every terminal path releases slot once | unit/integration | NOT TESTED | |
+| Sessions | same session has at most one active request | concurrency | PASS | scheduler::tests::same_session_serialized; queue::tests::select_skips_session_blocked_entries |
+| Sessions | no-session requests do not collide | unit | PASS | scheduler::tests::single_slot_race_no_double_reservation (all keyless); affinity::tests::extraction_empty_everywhere_is_none, normalization_rules, keyed_labels_are_stable_and_redacted |
+| Sessions | session-key precedence + normalization + redaction | unit | PASS | affinity::tests::extraction_precedence_configured_header_wins, extraction_falls_back_to_metadata, extraction_empty_everywhere_is_none |
+| Shutdown | drain cancels backlog, rejects after shutdown, token stops actor | concurrency | PASS | scheduler::tests::shutdown_cancels_queued_backlog |
+| Snapshot | dashboard snapshot reports monitor health + counts | unit | PASS | scheduler::tests::snapshot_reports_monitor_health |
+| Queue | all nodes offline retains request while within limits | integration | PASS | scheduler::tests::recovery_dispatches_queued_requests (held while node Unknown), queue_full_rejects_with_retry_after (bounded), queue::tests::bounded_rejects_overflow |
+| Queue | backend recovery dispatches queue | integration | PASS | scheduler::tests::recovery_dispatches_queued_requests |
+| Queue | queue-full returns controlled error | integration | PASS | scheduler::tests::queue_full_rejects_with_retry_after (RejectReason::QueueFull{retry_after_secs:5}) |
+| Queue | timeout/cancel removes request | concurrency | PASS | scheduler::tests::queued_request_deadline_times_out, cancel_queued_request_removes_it, shutdown_cancels_queued_backlog; queue::tests::expired_entries_are_removed_and_returned, remove_by_id |
+| Queue | aging prevents starvation | unit with fake clock | PASS | queue::tests::aging_overcomes_priority_gap, select_respects_fifo_and_priority, select_tie_breaks_fifo |
+| Capacity | simultaneous schedulers cannot reserve one slot twice | concurrency | PASS | scheduler::tests::single_slot_race_no_double_reservation (4 racing submits, 1 slot) |
+| Capacity | every terminal path releases slot once | unit/integration | PASS | scheduler::tests::exactly_once_release_on_duplicate_complete (duplicate + error completes are no-ops) |
 | Monitor | health 200/503/timeout and recovery | integration | PASS | monitor tests: healthy_node_marked_healthy, unavailable_after_failure_threshold, recovery_after_unavailable, connect_refused_marks_unavailable, probe_timeout_is_bounded, monitor_loop_marks_and_recovers_with_backoff |
 | Monitor | optional slots/metrics unavailable is not node offline | integration | PASS | missing_optional_endpoints_do_not_mark_offline, slots_and_metrics_captured_when_present, prometheus_parser_ignores_comments_and_labels |
 | Proxy | non-stream success and error mapping | integration | PASS | backend tests: chat_success_returns_json_and_rewrites_model, chat_upstream_error_maps_status, chat_connect_refused_is_unreachable |

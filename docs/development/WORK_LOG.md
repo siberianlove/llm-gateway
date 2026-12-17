@@ -98,3 +98,36 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 
 ### Exact next action
 - `Phase 4 (per IMPLEMENTATION_PLAN): src/types.rs (request state machine), src/scheduler/{mod,queue,affinity}.rs — bounded global queue (timeouts, fairness/aging), session affinity map with TTL + per-session serialization, RAII slot reservation; deterministic concurrency tests per Phase 4 exit gate.`
+
+## Session 3, 2026-12-17 — Phase 4 complete
+
+**Scope:** request lifecycle, session registry, queue, reservations (IMPLEMENTATION_PLAN Phase 4).
+
+**Files added/changed**
+- `src/types.rs` (new): `RequestId/BackendId/ProfileId/SessionKey`, `RequestState` + `is_terminal()`, `QueuedRequest`, `WaitReason`, `SubmitEvent` (acceptance + terminal events), bounded `ActivityRing`, `Snapshot`.
+- `src/scheduler/affinity.rs` (new): `fxhash64`, keyed digest for unsafe session keys, `normalize_session_key` (trim, ≤128 chars, charset gate), `extract_session_key` per ADR-006 precedence (config header > X-Session-ID > X-Chat-ID > X-Conversation-ID > metadata.session_id), `AffinityMap` with TTL.
+- `src/scheduler/queue.rs` (new): bounded FIFO, `effective_priority = priority + aging` (1 pt/sec, starvation-free), `select()` with pure eligibility predicate (no side effects until selection is committed), per-session cap, `expired()` deadline sweep.
+- `src/scheduler/mod.rs` (new): single-owner actor (ADR-005): `mpsc` commands, `oneshot`-free event channel, `reservations: HashMap<BackendId, u32>` capped by `max_parallel`, session gate (`session_active`), affinity updates on `Completion::Ok`, activity ring, `dispatch_pass`, `enforce_deadlines`, shutdown drain (reject-after-shutdown until token fires).
+- `src/monitor.rs`: `#[cfg(test)] force_health` hook for deterministic scheduler tests.
+- `src/main.rs`: registered `mod scheduler; mod types;`.
+
+**Design fixes found during implementation**
+- oneshot reply channel cannot deliver both `Queued` acceptance and a later terminal event → replaced with `mpsc::UnboundedSender<SubmitEvent>` (protocol: one acceptance event, then one terminal event for queued requests). Maps cleanly onto ADR-007 strategy A for Phase 6.
+- `Queue::select` predicate originally mutated the queue inside the closure → rewritten as pure predicate + commit-after-selection (invariant 6).
+- Borrow-checker: selection closures now call free functions (`eligible_backends`, `select_backend`) with explicit field borrows instead of `&mut self` methods.
+- Shutdown semantics: `Shutdown` command drains the backlog but keeps rejecting until the cancellation token fires (production path) or senders drop.
+
+**Verification**
+- `cargo test` → 67 passed, 0 failed (21 config + 2 error + 5 backend + 9 monitor + 30 new scheduler/queue/affinity).
+- `cargo clippy --all-targets --all-features -- -D warnings` → 0 warnings.
+- `cargo fmt --check` → clean.
+
+**Decisions / deviations**
+- Selection in Phase 4 is intentionally basic (affinity tie-breaker > quality rank > utilization > id); full strategy scoring lands in Phase 5 behind the same `select_backend` signature.
+- Expired affinity entries are reported absent by `get` but physically removed on `set` (keeps `get` usable from shared borrows).
+
+**Risks / notes**
+- Aging is wall-clock based; tests use short deadlines with a 10 ms actor tick — stable, no sleep-races observed.
+- `force_health` is test-only (`#[cfg(test)]`).
+
+**Next action:** Phase 5 — profile selectors with synthetic states and fake time; `/v1/models` listing data; decision explanations.

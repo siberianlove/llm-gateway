@@ -9,7 +9,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 1 | Requirements, architecture, API contract, ADRs, UI wireframe | DONE | All requirements mapped to modules/tests (below + DECISIONS.md) |
 | 2 | Rust skeleton, validated YAML config, CLI | DONE | Config tests (21) + fmt/clippy/test green; binary smoke (WORK_LOG S1) |
 | 3 | Backend client, health monitor, optional slots/metrics | DONE | 14 mock-upstream tests: transitions, backoff, recovery, optional metrics absence (WORK_LOG S2) |
-| 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | NOT STARTED | Concurrency and lifecycle tests |
+| 4 | Request lifecycle, session map, bounded queue, cancellation, reservations | DONE | 30 scheduler/queue/affinity tests: race, session serialization, recovery, cancel, bounded, exactly-once, aging (WORK_LOG S3) |
 | 5 | Profile policies and scheduler | NOT STARTED | Deterministic quality/balanced/throughput tests |
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | NOT STARTED | Streaming/non-streaming integration tests |
 | 7 | Admin APIs, metrics, bounded activity | NOT STARTED | Snapshot consistency + privacy tests |
@@ -74,10 +74,12 @@ Requirement → module mapping:
 ### Phase 4 — Request lifecycle, queue, sessions, reservations
 - Files: `src/scheduler/mod.rs`, `queue.rs`, `affinity.rs`, `src/types.rs`.
 - Exit: deterministic tests: no double reservation (concurrent race), no same-session overlap, recovery dispatch, cancel removal, bounded queue, exactly-once release, aging starvation test.
+- **DONE (WORK_LOG Session 3):** all exit criteria covered by 30 tests; 67 total green. Event protocol: `SubmitEvent` (acceptance + terminal events). Selection hook `select_backend()` in `mod.rs` is intentionally basic (affinity > rank > utilization) pending Phase 5 policies.
 
 ### Phase 5 — Scheduler and profile policies
 - Files: `src/scheduler/policy.rs`.
 - Exit: synthetic node-state tests for quality/balanced/throughput incl. fallback wait budget (fake clock) and quality floor.
+- Note: replace/augment `select_backend()` in `mod.rs` with per-strategy scoring from `policy.rs`; keep the same signature so the actor loop is unchanged.
 
 ### Phase 6 — OpenAI API and streaming proxy
 - Files: `src/api/chat.rs`, `src/api/errors.rs`, integration tests with mock axum upstream.

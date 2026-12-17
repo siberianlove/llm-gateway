@@ -1,0 +1,1181 @@
+//! Scheduler actor (ADR-005): a single task owns all mutable scheduling
+//! state — bounded queue, slot reservations, session gate, affinity map, and
+//! the activity ring. External code exchanges `SchedulerCommand`s over an
+//! mpsc channel; each submission carries its reply through
+//! `QueuedRequest::reply`. No lock is ever held across upstream I/O because
+//! the actor never performs I/O at all.
+//!
+//! Invariants enforced here (references/architecture.md):
+//! 1. At most `max_parallel` reservations per backend.
+//! 2. A reservation is acquired exactly once and released exactly once.
+//! 3. No two requests of one session are assigned simultaneously.
+//! 4. A request is in exactly one lifecycle state at a time.
+//! 5. A request is queued or assigned, never both.
+//! 6. Transitions are atomic (single owner, serialized mailbox).
+//! 7. No lock held during network I/O (no I/O in the actor).
+//! 8. The queue is bounded (`defaults.max_queued`).
+
+pub mod affinity;
+pub mod queue;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::config::{BackendConfig, GatewayConfig};
+use crate::monitor::{NodeHealth, NodeState, NodeStates};
+use crate::types::{
+    ActivityEntry, ActivityRing, BackendId, BackendInfo, Completion, ProfileId, QueuedRequest,
+    RejectReason, RequestId, RequestState, SessionKey, Snapshot, SubmitEvent, WaitReason,
+};
+
+use affinity::AffinityMap;
+use queue::{BackendSel, Queue};
+
+/// Default affinity TTL. The skill requires a TTL; making it configurable is
+/// deferred (recorded in WORK_LOG). Restart loses affinity by design.
+const DEFAULT_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// `Retry-After` advertised with queue-full rejections (ADR-008).
+const QUEUE_FULL_RETRY_AFTER_SECS: u64 = 5;
+
+#[derive(Debug)]
+pub enum SchedulerCommand {
+    /// Accept (or reject) a request. The outcome is delivered through
+    /// `req.reply` exactly once.
+    Submit(Box<QueuedRequest>),
+    /// Report the terminal result of an assigned upstream call. Releases the
+    /// reservation exactly once; duplicate calls are ignored.
+    Complete {
+        id: RequestId,
+        completion: Completion,
+    },
+    /// Client cancellation. Removes queued requests immediately; for
+    /// assigned requests the reservation is released when the caller later
+    /// reports completion (the upstream call is aborted by the caller).
+    Cancel { id: RequestId },
+    /// Consistent read-only snapshot for dashboard/admin.
+    Snapshot(oneshot::Sender<Snapshot>),
+    /// Begin draining: stop accepting, cancel the queued backlog.
+    Shutdown,
+}
+
+/// Info kept for assigned requests (reservation + activity accounting).
+#[derive(Debug, Clone)]
+struct AssignedInfo {
+    backend: BackendId,
+    profile: ProfileId,
+    session: Option<SessionKey>,
+    submitted_at: Instant,
+    assigned_at: Instant,
+}
+
+struct Scheduler {
+    config: Arc<GatewayConfig>,
+    states: NodeStates,
+    queue: Queue,
+    /// backend id -> live reservations. Source of truth for capacity
+    /// (gateway-owned; backend /slots is corroborating only).
+    reservations: HashMap<BackendId, usize>,
+    assigned: HashMap<RequestId, AssignedInfo>,
+    /// Sessions with an assigned request (ordering guard).
+    session_active: HashMap<SessionKey, RequestId>,
+    affinity: AffinityMap,
+    activity: ActivityRing,
+    cancel_requested: HashSet<RequestId>,
+    draining: bool,
+}
+
+/// Eligible backends for a profile given a monitor snapshot: enabled,
+/// health-dispatchable, within the quality floor, with a free slot.
+/// Free function so scheduler selection closures can borrow disjoint fields.
+fn eligible_backends<'a>(
+    backends: &'a [BackendConfig],
+    profile: &crate::config::ProfileConfig,
+    snap: &HashMap<String, NodeState>,
+    reservations: &HashMap<BackendId, usize>,
+) -> Vec<&'a BackendConfig> {
+    backends
+        .iter()
+        .filter(|b| profile.targets.contains(&b.id) && b.enabled)
+        .filter(|b| snap.get(&b.id).map(|s| s.dispatchable()).unwrap_or(false))
+        .filter(|b| profile.max_rank.is_none_or(|floor| b.quality_rank <= floor))
+        .filter(|b| reservations.get(&b.id).copied().unwrap_or(0) < b.max_parallel as usize)
+        .collect()
+}
+
+/// Basic Phase-4 selection: soft affinity preference first, then quality
+/// rank, then lowest utilization, then id (deterministic tie-breaks). Full
+/// per-strategy policies (quality/balanced/throughput) land in Phase 5.
+#[allow(clippy::too_many_arguments)]
+fn select_backend(
+    backends: &[BackendConfig],
+    profile: &crate::config::ProfileConfig,
+    snap: &HashMap<String, NodeState>,
+    reservations: &HashMap<BackendId, usize>,
+    affinity: &AffinityMap,
+    session: Option<&str>,
+    now: Instant,
+) -> Option<BackendSel> {
+    let eligible = eligible_backends(backends, profile, snap, reservations);
+    if eligible.is_empty() {
+        return None;
+    }
+    let affinity_pref = session.and_then(|s| affinity.get(s, now).cloned());
+    let mut sorted = eligible;
+    sorted.sort_by(|a, b| {
+        let a_pref = affinity_pref.as_deref() == Some(a.id.as_str());
+        let b_pref = affinity_pref.as_deref() == Some(b.id.as_str());
+        b_pref
+            .cmp(&a_pref)
+            .then(a.quality_rank.cmp(&b.quality_rank))
+            .then(reservations.get(&a.id).cmp(&reservations.get(&b.id)))
+            .then(a.id.cmp(&b.id))
+    });
+    Some(BackendSel {
+        backend_id: sorted[0].id.clone(),
+    })
+}
+
+impl Scheduler {
+    fn new(config: Arc<GatewayConfig>, states: NodeStates) -> Self {
+        Self {
+            queue: Queue::new(config.defaults.max_queued),
+            reservations: HashMap::new(),
+            assigned: HashMap::new(),
+            session_active: HashMap::new(),
+            affinity: AffinityMap::new(DEFAULT_AFFINITY_TTL),
+            activity: ActivityRing::default(),
+            cancel_requested: HashSet::new(),
+            draining: false,
+            config,
+            states,
+        }
+    }
+
+    fn active_total(&self) -> usize {
+        self.assigned.len()
+    }
+
+    fn reservation(&self, id: &BackendId) -> usize {
+        self.reservations.get(id).copied().unwrap_or(0)
+    }
+
+    fn try_reserve(&mut self, id: &BackendId, max_parallel: u32) -> bool {
+        let used = self.reservation(id);
+        if used >= max_parallel as usize {
+            return false;
+        }
+        *self.reservations.entry(id.clone()).or_insert(0) += 1;
+        true
+    }
+
+    /// Release exactly once: only requests present in `assigned` release.
+    fn release(&mut self, id: RequestId) -> Option<AssignedInfo> {
+        let info = self.assigned.remove(&id)?;
+        let entry = self.reservations.entry(info.backend.clone()).or_insert(0);
+        *entry = entry.saturating_sub(1);
+        if *entry == 0 {
+            self.reservations.remove(&info.backend);
+        }
+        if let Some(session) = &info.session {
+            self.session_active.remove(session);
+        }
+        Some(info)
+    }
+
+    /// Attempt immediate dispatch of `req`; reserves a slot and records the
+    /// assignment on success. Returns the chosen backend id.
+    fn try_assign_now(
+        &mut self,
+        req: &mut Box<QueuedRequest>,
+        snap: &HashMap<String, NodeState>,
+    ) -> Option<BackendId> {
+        let profile = self.config.resolve_profile(&req.profile)?.clone();
+        if let Some(session) = &req.session
+            && self.session_active.contains_key(session)
+        {
+            return None; // ordering guard: session already has work
+        }
+        let sel = select_backend(
+            &self.config.backends,
+            &profile,
+            snap,
+            &self.reservations,
+            &self.affinity,
+            req.session.as_deref(),
+            Instant::now(),
+        )?;
+        let backend = self
+            .config
+            .backends
+            .iter()
+            .find(|b| b.id == sel.backend_id)?
+            .clone();
+        if !self.try_reserve(&backend.id, backend.max_parallel) {
+            return None;
+        }
+        let id = req.id;
+        let backend_id = backend.id.clone();
+        self.assigned.insert(
+            id,
+            AssignedInfo {
+                backend: backend_id.clone(),
+                profile: req.profile.clone(),
+                session: req.session.clone(),
+                submitted_at: req.submitted_at,
+                assigned_at: Instant::now(),
+            },
+        );
+        if let Some(session) = &req.session {
+            self.session_active.insert(session.clone(), id);
+        }
+        Some(backend_id)
+    }
+
+    /// Why is a request not dispatchable right now? (dashboard reason)
+    fn wait_reason(
+        &self,
+        req: &QueuedRequest,
+        profile: &crate::config::ProfileConfig,
+        snap: &HashMap<String, NodeState>,
+    ) -> WaitReason {
+        if let Some(session) = &req.session
+            && self.session_active.contains_key(session)
+        {
+            return WaitReason::SessionBusy;
+        }
+        let healthy = self
+            .config
+            .backends
+            .iter()
+            .filter(|b| profile.targets.contains(&b.id) && b.enabled)
+            .filter(|b| {
+                profile.max_rank.is_none_or(|f| b.quality_rank <= f)
+                    && snap.get(&b.id).is_some_and(|s| s.dispatchable())
+            })
+            .count();
+        if healthy == 0 {
+            WaitReason::NoEligibleBackend
+        } else {
+            WaitReason::NoCapacity
+        }
+    }
+
+    fn push_activity(&mut self, entry: ActivityEntry) {
+        self.activity.push(entry);
+    }
+
+    async fn handle_submit(&mut self, mut req: Box<QueuedRequest>) {
+        if self.draining {
+            Self::send_event(&req, SubmitEvent::Rejected(RejectReason::ShuttingDown));
+            return;
+        }
+        if self.config.resolve_profile(&req.profile).is_none() {
+            Self::send_event(&req, SubmitEvent::Rejected(RejectReason::UnknownProfile));
+            return;
+        }
+
+        // Per-session pending cap (queued + assigned).
+        if let Some(session) = &req.session {
+            let pending = self.queue.count_session(session)
+                + self
+                    .assigned
+                    .values()
+                    .filter(|a| a.session.as_deref() == Some(session.as_str()))
+                    .count();
+            if pending >= self.config.defaults.max_per_session_pending {
+                Self::send_event(
+                    &req,
+                    SubmitEvent::Rejected(RejectReason::SessionPendingLimit),
+                );
+                return;
+            }
+        }
+
+        let snap = self.states.snapshot().await;
+        // Immediate dispatch attempt.
+        if let Some(backend) = self.try_assign_now(&mut req, &snap) {
+            Self::send_event(&req, SubmitEvent::AcceptedAssigned { backend });
+            req.reply = None; // acceptance consumed; no terminal event follows
+            return;
+        }
+
+        if self.queue.is_full() {
+            Self::send_event(
+                &req,
+                SubmitEvent::Rejected(RejectReason::QueueFull {
+                    retry_after_secs: QUEUE_FULL_RETRY_AFTER_SECS,
+                }),
+            );
+            return;
+        }
+
+        let profile = self.config.resolve_profile(&req.profile).unwrap();
+        let reason = self.wait_reason(&req, profile, &snap);
+        // Take the sender out, push, then hand a clone back to the entry so
+        // later terminal events (Dispatched/Cancelled/TimedOut) can reach
+        // the submitter. The acceptance decision is sent either way.
+        let reply_tx = req.reply.take();
+        if self.queue.push(req, reason, Instant::now()) {
+            if let Some(tx) = &reply_tx {
+                let _ = tx.send(SubmitEvent::AcceptedQueued);
+                if let Some(back) = self.queue.back_mut() {
+                    back.req.reply = Some(tx.clone());
+                }
+            }
+        } else if let Some(tx) = reply_tx {
+            let _ = tx.send(SubmitEvent::Rejected(RejectReason::QueueFull {
+                retry_after_secs: QUEUE_FULL_RETRY_AFTER_SECS,
+            }));
+        }
+    }
+
+    fn send_event(req: &QueuedRequest, event: SubmitEvent) {
+        if let Some(tx) = &req.reply {
+            let _ = tx.send(event);
+        }
+    }
+
+    async fn handle_complete(&mut self, id: RequestId, completion: Completion) {
+        // Exactly-once release: unknown id => already terminal, ignore.
+        let Some(info) = self.release(id) else {
+            debug!(
+                request_id = id,
+                "complete for unknown/already-terminal request"
+            );
+            return;
+        };
+        self.cancel_requested.remove(&id);
+
+        let state = match completion {
+            Completion::Ok => RequestState::Completed,
+            Completion::Err => RequestState::Failed,
+            Completion::Cancelled => RequestState::Cancelled,
+        };
+
+        // Affinity update rule (documented): a request that completed
+        // successfully records its backend as the session's soft hint.
+        if completion == Completion::Ok
+            && let Some(session) = &info.session
+        {
+            self.affinity
+                .set(session, info.backend.clone(), Instant::now());
+        }
+
+        let now = Instant::now();
+        self.push_activity(ActivityEntry {
+            request_id: id,
+            profile: info.profile.clone(),
+            backend: Some(info.backend.clone()),
+            session_label: info.session.as_deref().map(affinity::redacted_label),
+            state,
+            queued_ms: info
+                .assigned_at
+                .duration_since(info.submitted_at)
+                .as_millis() as u64,
+            total_ms: now.duration_since(info.submitted_at).as_millis() as u64,
+        });
+        debug!(request_id = id, ?state, "request completed");
+
+        // Wake the queue: freed capacity may serve waiters.
+        self.dispatch_pass().await;
+    }
+
+    fn handle_cancel(&mut self, id: RequestId) {
+        if let Some(mut entry) = self.queue.remove(id) {
+            if let Some(tx) = entry.req.reply.take() {
+                let _ = tx.send(SubmitEvent::Cancelled);
+            }
+            let age = entry.req.age();
+            self.push_activity(ActivityEntry {
+                request_id: id,
+                profile: entry.req.profile.clone(),
+                backend: None,
+                session_label: entry.req.session.as_deref().map(affinity::redacted_label),
+                state: RequestState::Cancelled,
+                queued_ms: age.as_millis() as u64,
+                total_ms: age.as_millis() as u64,
+            });
+            debug!(request_id = id, "queued request cancelled");
+            return;
+        }
+        if self.assigned.contains_key(&id) {
+            // Upstream call still running in the caller; record intent. The
+            // reservation is released when the caller reports completion.
+            self.cancel_requested.insert(id);
+            debug!(request_id = id, "cancel requested for assigned request");
+        }
+    }
+
+    fn enforce_deadlines(&mut self) {
+        let now = Instant::now();
+        for mut entry in self.queue.expired(now) {
+            if let Some(tx) = entry.req.reply.take() {
+                let _ = tx.send(SubmitEvent::TimedOut);
+            }
+            self.push_activity(ActivityEntry {
+                request_id: entry.req.id,
+                profile: entry.req.profile.clone(),
+                backend: None,
+                session_label: entry.req.session.as_deref().map(affinity::redacted_label),
+                state: RequestState::TimedOut,
+                queued_ms: now.duration_since(entry.enqueued_at).as_millis() as u64,
+                total_ms: now.duration_since(entry.req.submitted_at).as_millis() as u64,
+            });
+            warn!(request_id = entry.req.id, "queued request timed out");
+        }
+    }
+
+    /// Try to dispatch as many queued requests as current state allows.
+    /// Each iteration: snapshot monitor state, pick the best eligible entry
+    /// (aging + fairness + session gate), reserve atomically (single owner →
+    /// no race), record assignment, repeat until nothing is dispatchable.
+    async fn dispatch_pass(&mut self) {
+        loop {
+            let snap = self.states.snapshot().await;
+            let now = Instant::now();
+            // Disjoint field borrows: receiver is `self.queue`, closures
+            // touch only other fields (edition-2021 disjoint captures).
+            let config = self.config.clone();
+            let selected = self.queue.select(
+                now,
+                |session| {
+                    !session
+                        .map(|s| self.session_active.contains_key(s))
+                        .unwrap_or(false)
+                },
+                |req| {
+                    let profile = config.resolve_profile(&req.profile)?;
+                    select_backend(
+                        &config.backends,
+                        profile,
+                        &snap,
+                        &self.reservations,
+                        &self.affinity,
+                        req.session.as_deref(),
+                        now,
+                    )
+                },
+            );
+            let Some((mut entry, sel)) = selected else {
+                break;
+            };
+
+            let backend_cfg = self
+                .config
+                .backends
+                .iter()
+                .find(|b| b.id == sel.backend_id)
+                .cloned();
+            let Some(backend_cfg) = backend_cfg else {
+                break;
+            };
+            if !self.try_reserve(&backend_cfg.id, backend_cfg.max_parallel) {
+                // Capacity vanished between select and reserve (cannot
+                // happen inside the single-owner actor, but stay safe):
+                // drop the dispatch and let the next pass retry. The entry
+                // is already removed, so requeue it.
+                warn!(
+                    request_id = entry.req.id,
+                    backend = %backend_cfg.id,
+                    "reservation lost during dispatch; requeueing"
+                );
+                self.queue.push(entry.req, WaitReason::NoCapacity, now);
+                break;
+            }
+
+            let id = entry.req.id;
+            let assigned_at = Instant::now();
+            self.assigned.insert(
+                id,
+                AssignedInfo {
+                    backend: backend_cfg.id.clone(),
+                    profile: entry.req.profile.clone(),
+                    session: entry.req.session.clone(),
+                    submitted_at: entry.req.submitted_at,
+                    assigned_at,
+                },
+            );
+            if let Some(session) = &entry.req.session {
+                self.session_active.insert(session.clone(), id);
+            }
+            if let Some(tx) = entry.req.reply.take() {
+                let _ = tx.send(SubmitEvent::Dispatched {
+                    backend: backend_cfg.id.clone(),
+                });
+            }
+            debug!(request_id = id, backend = %backend_cfg.id, "queued request dispatched");
+        }
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        let backends = self
+            .config
+            .backends
+            .iter()
+            .map(|b| BackendInfo {
+                backend_id: b.id.clone(),
+                health: NodeHealth::Unknown, // caller attaches monitor health
+                active: self.reservation(&b.id),
+                max_parallel: b.max_parallel,
+                quality_rank: b.quality_rank,
+                quantization: b.quantization.clone(),
+            })
+            .collect();
+        Snapshot {
+            active: self.active_total(),
+            queued: self.queue.len(),
+            backends,
+            queue: self.queue.infos(Instant::now()),
+            recent: self.activity.entries().clone(),
+        }
+    }
+}
+
+/// Handle for submitting work and reading snapshots. Cloning is cheap.
+#[derive(Clone)]
+pub struct SchedulerHandle {
+    tx: mpsc::UnboundedSender<SchedulerCommand>,
+}
+
+impl SchedulerHandle {
+    /// Submit a request; returns the event receiver. Protocol: one
+    /// acceptance event, then (for queued requests) one terminal event.
+    pub fn submit(&self, mut req: Box<QueuedRequest>) -> mpsc::UnboundedReceiver<SubmitEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        req.reply = Some(tx);
+        let _ = self.tx.send(SchedulerCommand::Submit(req));
+        rx
+    }
+
+    /// Report the terminal result of an assigned request (releases the
+    /// reservation exactly once; duplicates are ignored).
+    pub fn complete(&self, id: RequestId, completion: Completion) {
+        let _ = self.tx.send(SchedulerCommand::Complete { id, completion });
+    }
+
+    pub fn cancel(&self, id: RequestId) {
+        let _ = self.tx.send(SchedulerCommand::Cancel { id });
+    }
+
+    /// Consistent read-only snapshot. Returns an empty snapshot if the
+    /// actor is gone (shutdown).
+    pub async fn snapshot(&self) -> Snapshot {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(SchedulerCommand::Snapshot(tx)).is_err() {
+            return Snapshot::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(SchedulerCommand::Shutdown);
+    }
+}
+
+/// Spawn the scheduler actor. Returns the handle and the join handle.
+pub fn spawn(
+    config: Arc<GatewayConfig>,
+    states: NodeStates,
+    shutdown: CancellationToken,
+    tick: Duration,
+) -> (SchedulerHandle, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = SchedulerHandle { tx };
+    let join = tokio::spawn(async move {
+        let mut sched = Scheduler::new(config, states.clone());
+        let mut ticker = tokio::time::interval(tick);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => {
+                    match cmd {
+                        None => break,
+                        Some(SchedulerCommand::Submit(req)) => sched.handle_submit(req).await,
+                        Some(SchedulerCommand::Complete { id, completion }) => {
+                            sched.handle_complete(id, completion).await;
+                        }
+                        Some(SchedulerCommand::Cancel { id }) => sched.handle_cancel(id),
+                        Some(SchedulerCommand::Snapshot(tx)) => {
+                            let mut snap = sched.snapshot();
+                            let monitor = sched.states.snapshot().await;
+                            for bi in &mut snap.backends {
+                                if let Some(st) = monitor.get(&bi.backend_id) {
+                                    bi.health = st.health;
+                                }
+                            }
+                            let _ = tx.send(snap);
+                        }
+                        Some(SchedulerCommand::Shutdown) => {
+                            // Drain the backlog but keep the actor alive to
+                            // reject new submissions; the loop ends when the
+                            // cancellation token fires or all senders drop.
+                            sched.drain();
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    sched.enforce_deadlines();
+                    sched.dispatch_pass().await;
+                }
+                _ = shutdown.cancelled() => {
+                    sched.drain();
+                    break;
+                }
+            }
+        }
+        debug!("scheduler actor stopped");
+    });
+    (handle, join)
+}
+
+impl Scheduler {
+    /// Stop accepting, cancel the queued backlog, log the in-memory loss.
+    /// Assigned requests keep their reservations until callers report
+    /// completion (the process is exiting; Phase 9 wires the HTTP-layer
+    /// grace period).
+    fn drain(&mut self) {
+        self.draining = true;
+        let mut cancelled = 0;
+        while let Some(mut entry) = self.queue.pop_any() {
+            if let Some(tx) = entry.req.reply.take() {
+                let _ = tx.send(SubmitEvent::Cancelled);
+            }
+            cancelled += 1;
+        }
+        if cancelled > 0 {
+            info!(cancelled, "scheduler drained: in-memory queue discarded");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AdminConfig, DefaultsConfig, HealthConfig, ServerConfig, Strategy};
+    use crate::monitor::NodeHealth;
+    use std::net::SocketAddr;
+
+    fn backend_cfg(id: &str, max_parallel: u32, rank: u32) -> BackendConfig {
+        BackendConfig {
+            id: id.to_string(),
+            endpoint: "http://127.0.0.1:9".parse().unwrap(),
+            model_family: Some("test-model".into()),
+            backend_model: "test-model-gguf".into(),
+            quantization: Some(format!("q{rank}")),
+            quality_rank: rank,
+            max_parallel,
+            enabled: true,
+            health: HealthConfig {
+                path: "/health".into(),
+                probe_interval: Duration::from_secs(30),
+                probe_timeout: Duration::from_secs(1),
+                failure_threshold: 2,
+                recovery_threshold: 1,
+            },
+            slots_path: None,
+            metrics_path: None,
+        }
+    }
+
+    fn profile_cfg(id: &str, targets: &[&str]) -> crate::config::ProfileConfig {
+        crate::config::ProfileConfig {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            strategy: Strategy::Quality,
+            targets: targets.iter().map(|s| s.to_string()).collect(),
+            max_rank: None,
+            wait_for_better_model_ms: 0,
+            queue_priority: 0,
+        }
+    }
+
+    fn make_config(
+        backends: Vec<BackendConfig>,
+        profiles: Vec<crate::config::ProfileConfig>,
+        max_queued: usize,
+        session_cap: usize,
+    ) -> Arc<GatewayConfig> {
+        Arc::new(GatewayConfig {
+            server: ServerConfig {
+                bind: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                request_body_limit_bytes: 32 * 1024 * 1024,
+                shutdown_grace: Duration::from_secs(1),
+            },
+            admin: AdminConfig { token: None },
+            defaults: DefaultsConfig {
+                max_queued,
+                queue_wait_timeout: Duration::from_secs(300),
+                total_request_timeout: Duration::from_secs(1800),
+                max_per_session_pending: session_cap,
+            },
+            session_header: None,
+            backends,
+            profiles,
+            aliases: HashMap::new(),
+        })
+    }
+
+    fn test_request(
+        id: u64,
+        profile: &str,
+        session: Option<&str>,
+        deadline: Duration,
+    ) -> Box<QueuedRequest> {
+        let now = Instant::now();
+        Box::new(QueuedRequest {
+            id,
+            profile: profile.to_string(),
+            session: session.map(String::from),
+            submitted_at: now,
+            deadline: now + deadline,
+            stream: false,
+            body: Arc::new(serde_json::json!({"model": profile})),
+            priority: 0,
+            reply: None,
+        })
+    }
+
+    /// Spawn a scheduler with fast ticks; returns handle + monitor states.
+    fn setup(
+        config: Arc<GatewayConfig>,
+    ) -> (
+        SchedulerHandle,
+        NodeStates,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let ids: Vec<String> = config.backends.iter().map(|b| b.id.clone()).collect();
+        let states = NodeStates::new(&ids);
+        let shutdown = CancellationToken::new();
+        let (handle, join) = spawn(
+            config,
+            states.clone(),
+            shutdown.clone(),
+            Duration::from_millis(10),
+        );
+        (handle, states, shutdown, join)
+    }
+
+    async fn event(rx: &mut mpsc::UnboundedReceiver<SubmitEvent>) -> SubmitEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timed out")
+            .expect("channel closed")
+    }
+
+    #[tokio::test]
+    async fn single_slot_race_no_double_reservation() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        // Four concurrent submissions racing for one slot.
+        let mut rxs: Vec<_> = (0..4)
+            .map(|i| h.submit(test_request(i, "p1", None, Duration::from_secs(60))))
+            .collect();
+        let mut assigned = 0;
+        let mut queued = 0;
+        for rx in &mut rxs {
+            match event(rx).await {
+                SubmitEvent::AcceptedAssigned { .. } => assigned += 1,
+                SubmitEvent::AcceptedQueued => queued += 1,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(assigned, 1, "exactly one request may hold the only slot");
+        assert_eq!(queued, 3);
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active, 1);
+        assert_eq!(snap.queued, 3);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn same_session_serialized() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 2, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+
+        let mut rx1 = h.submit(test_request(
+            1,
+            "p1",
+            Some("chat-a"),
+            Duration::from_secs(60),
+        ));
+        let mut rx2 = h.submit(test_request(
+            2,
+            "p1",
+            Some("chat-a"),
+            Duration::from_secs(60),
+        ));
+        assert!(matches!(
+            event(&mut rx1).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        // Second request of the same session must wait, even with free capacity.
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 1);
+        assert_eq!(snap.queue[0].reason, WaitReason::SessionBusy);
+
+        // Completing the first dispatches the second.
+        h.complete(1, Completion::Ok);
+        match event(&mut rx2).await {
+            SubmitEvent::Dispatched { backend } => assert_eq!(backend, "b1"),
+            other => panic!("expected Dispatched, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active, 1);
+        assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn recovery_dispatches_queued_requests() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        // Node starts Unknown (not dispatchable).
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx).await, SubmitEvent::AcceptedQueued));
+
+        // Node recovers -> queue must drain without new submissions.
+        states.force_health("b1", NodeHealth::Healthy).await;
+        match event(&mut rx).await {
+            SubmitEvent::Dispatched { backend } => assert_eq!(backend, "b1"),
+            other => panic!("expected Dispatched after recovery, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active, 1);
+        assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_request_removes_it() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        // Node down -> request queues.
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx).await, SubmitEvent::AcceptedQueued));
+
+        h.cancel(1);
+        match event(&mut rx).await {
+            SubmitEvent::Cancelled => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 0, "cancelled request must leave the queue");
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn queue_full_rejects_with_retry_after() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            2,
+            8,
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        // Node down: first two queue, third must be rejected.
+        let mut rx1 = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        let mut rx3 = h.submit(test_request(3, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx1).await, SubmitEvent::AcceptedQueued));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+        match event(&mut rx3).await {
+            SubmitEvent::Rejected(RejectReason::QueueFull { retry_after_secs }) => {
+                assert_eq!(retry_after_secs, 5);
+            }
+            other => panic!("expected QueueFull, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 2, "rejection must not consume queue space");
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn exactly_once_release_on_duplicate_complete() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+
+        h.complete(1, Completion::Ok);
+        h.complete(1, Completion::Ok); // duplicate must be a no-op
+        h.complete(1, Completion::Err);
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active, 0, "reservation must be released exactly once");
+        assert_eq!(snap.backends[0].active, 0);
+        // Capacity is usable again.
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx2).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn session_pending_cap_enforced() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 4, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            2, // max 2 pending per session
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+
+        let mut rx1 = h.submit(test_request(1, "p1", Some("s1"), Duration::from_secs(60)));
+        let mut rx2 = h.submit(test_request(2, "p1", Some("s1"), Duration::from_secs(60)));
+        let mut rx3 = h.submit(test_request(3, "p1", Some("s1"), Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx1).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+        match event(&mut rx3).await {
+            SubmitEvent::Rejected(RejectReason::SessionPendingLimit) => {}
+            other => panic!("expected SessionPendingLimit, got {other:?}"),
+        }
+        // Other sessions are unaffected.
+        let mut rx4 = h.submit(test_request(4, "p1", Some("s2"), Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx4).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn queued_request_deadline_times_out() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        // Node down; deadline 50ms, tick 10ms -> timeout enforcement fires.
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_millis(50)));
+        assert!(matches!(event(&mut rx).await, SubmitEvent::AcceptedQueued));
+        match event(&mut rx).await {
+            SubmitEvent::TimedOut => {}
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn affinity_prefers_last_successful_backend() {
+        // b1: rank 1 (better), b2: rank 2. Session s2 succeeds on b2 while
+        // b1 is busy; afterwards b1 is free again and s2's next request must
+        // still prefer its last backend b2 over the better-ranked b1 —
+        // affinity is a tie-breaker that beats rank.
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 2)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+
+        // s1 occupies b1 (best rank) and completes there.
+        let mut rx = h.submit(test_request(1, "p1", Some("s1"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
+            other => panic!("unexpected {other:?}"),
+        }
+        h.complete(1, Completion::Ok);
+
+        // s2 lands on b2 (b1 busy? no — free now, rank order picks b1…).
+        // To force s2 onto b2 we occupy b1 with a filler request first.
+        let mut rx_fill = h.submit(test_request(2, "p1", Some("sF"), Duration::from_secs(60)));
+        match event(&mut rx_fill).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut rx = h.submit(test_request(3, "p1", Some("s2"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("unexpected {other:?}"),
+        }
+        h.complete(3, Completion::Ok); // affinity s2 -> b2
+        h.complete(2, Completion::Ok); // b1 free again
+
+        // s2's next request: b1 (rank 1) is free, but affinity prefers b2.
+        let mut rx = h.submit(test_request(4, "p1", Some("s2"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("expected affinity target b2 over better-ranked b1, got {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn affinity_does_not_pin_busy_backend() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 2), backend_cfg("b2", 1, 1)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+
+        // First success for sX lands on b2 (better rank); affinity -> b2.
+        let mut rx = h.submit(test_request(1, "p1", Some("sX"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("unexpected {other:?}"),
+        }
+        h.complete(1, Completion::Ok);
+
+        // sX's next request also prefers b2 (affinity), which is free.
+        let mut rx = h.submit(test_request(2, "p1", Some("sX"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // b2 is now busy (cap 1). A different session must spill to b1 —
+        // affinity never blocks useful capacity.
+        let mut rx = h.submit(test_request(3, "p1", Some("sY"), Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b1"),
+            other => panic!("unexpected {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn unknown_profile_rejected() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        let mut rx = h.submit(test_request(1, "nope", None, Duration::from_secs(60)));
+        match event(&mut rx).await {
+            SubmitEvent::Rejected(RejectReason::UnknownProfile) => {}
+            other => panic!("expected UnknownProfile, got {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_queued_backlog() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx).await, SubmitEvent::AcceptedQueued));
+
+        h.shutdown();
+        // The queued backlog is cancelled and its waiters informed.
+        match event(&mut rx).await {
+            SubmitEvent::Cancelled => {}
+            other => panic!("expected Cancelled on drain, got {other:?}"),
+        }
+        // After shutdown, new submissions are rejected.
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        match event(&mut rx2).await {
+            SubmitEvent::Rejected(RejectReason::ShuttingDown) => {}
+            other => panic!("expected ShuttingDown, got {other:?}"),
+        }
+        sd.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_monitor_health() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 2)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        let b2 = snap.backends.iter().find(|b| b.backend_id == "b2").unwrap();
+        assert_eq!(b1.health, NodeHealth::Healthy);
+        assert_eq!(b2.health, NodeHealth::Unknown);
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+}

@@ -1,0 +1,208 @@
+//! Domain types shared by the scheduler, queue, and admin surfaces.
+//!
+//! The domain layer is deliberately decoupled from axum/HTTP types (see
+//! `references/architecture.md`): HTTP handlers convert requests into
+//! `QueuedRequest` and convert scheduler results back to HTTP/SSE at the
+//! boundary.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+pub type RequestId = u64;
+pub type BackendId = String;
+pub type ProfileId = String;
+/// Normalized, bounded session identity (see ADR-006). Never logged raw.
+pub type SessionKey = String;
+
+/// Lifecycle states of a gateway request. A request is in exactly one state
+/// at a time (architecture invariant 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestState {
+    /// Accepted, waiting for a backend.
+    Queued,
+    /// A backend slot is reserved; upstream call in progress.
+    Assigned,
+    /// Terminal: upstream finished successfully.
+    Completed,
+    /// Terminal: upstream failed.
+    Failed,
+    /// Terminal: client cancelled (while queued or running).
+    Cancelled,
+    /// Terminal: queue wait or total request deadline expired.
+    TimedOut,
+}
+
+impl RequestState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            RequestState::Completed
+                | RequestState::Failed
+                | RequestState::Cancelled
+                | RequestState::TimedOut
+        )
+    }
+}
+
+/// Why a request is waiting instead of dispatched. Surfaced in the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// No eligible backend currently has a free slot.
+    NoCapacity,
+    /// No eligible backend is healthy (all down / disabled / below floor).
+    NoEligibleBackend,
+    /// Another request from the same session is assigned (ordering guard).
+    SessionBusy,
+}
+
+/// A request accepted by the gateway, awaiting or holding a backend slot.
+#[derive(Debug)]
+pub struct QueuedRequest {
+    pub id: RequestId,
+    pub profile: ProfileId,
+    /// `None` when the client supplied no stable session identity: the
+    /// request is routable but gets no affinity and no serialization.
+    pub session: Option<SessionKey>,
+    pub submitted_at: Instant,
+    /// Hard deadline (queue wait / total request timeout), absolute instant.
+    pub deadline: Instant,
+    pub stream: bool,
+    /// Client body JSON (model field already resolved; kept as-is for the
+    /// backend client, which rewrites `model` upstream per ADR-010).
+    pub body: std::sync::Arc<Value>,
+    /// Configured bounded priority tie-breaker (profile `queue_priority`).
+    pub priority: i32,
+    /// Event channel owned by the submitter. The scheduler sends the
+    /// acceptance decision first, then (for queued requests) exactly one
+    /// terminal scheduling event: `Dispatched`, `Cancelled`, or `TimedOut`.
+    pub reply: Option<mpsc::UnboundedSender<SubmitEvent>>,
+}
+
+impl QueuedRequest {
+    /// Age since submission.
+    pub fn age(&self) -> Duration {
+        self.submitted_at.elapsed()
+    }
+    /// Time remaining until the deadline (saturating at zero).
+    pub fn time_left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Events delivered to the submitter over `QueuedRequest::reply`.
+///
+/// Protocol: exactly one acceptance decision first (`AcceptedQueued`,
+/// `AcceptedAssigned`, or `Rejected`), then — for queued requests only —
+/// exactly one terminal scheduling event (`Dispatched`, `Cancelled`, or
+/// `TimedOut`). This maps onto ADR-007 strategy A: the HTTP layer can hold
+/// the connection and wait for `Dispatched` before committing a response.
+#[derive(Debug, Clone)]
+pub enum SubmitEvent {
+    /// Accepted and waiting in the bounded queue.
+    AcceptedQueued,
+    /// Reserved slot on this backend; the caller performs the upstream call
+    /// and must report the terminal result with `SchedulerHandle::complete`.
+    AcceptedAssigned { backend: BackendId },
+    /// Not accepted (see reason). Client should back off.
+    Rejected(RejectReason),
+    /// A queued request was dispatched to a backend.
+    Dispatched { backend: BackendId },
+    /// A queued request was cancelled by the client.
+    Cancelled,
+    /// A queued request's deadline expired.
+    TimedOut,
+}
+
+#[derive(Debug, Clone)]
+pub enum RejectReason {
+    /// Global queue is full. `retry_after_secs` feeds the `Retry-After`
+    /// header (ADR-008: default 5).
+    QueueFull { retry_after_secs: u64 },
+    /// Too many pending requests for this session.
+    SessionPendingLimit,
+    /// Gateway is draining/shutting down.
+    ShuttingDown,
+    /// Unknown model/profile id (also covers unroutable profiles).
+    UnknownProfile,
+}
+
+/// Terminal result of an upstream call, reported back to the scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Ok,
+    Err,
+    Cancelled,
+}
+
+/// Bounded recent-activity entry (dashboard/audit). Never contains prompt
+/// bodies or raw session ids (only redacted labels).
+#[derive(Debug, Clone)]
+pub struct ActivityEntry {
+    pub request_id: RequestId,
+    pub profile: ProfileId,
+    pub backend: Option<BackendId>,
+    pub session_label: Option<String>,
+    pub state: RequestState,
+    pub queued_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Read-only queue view for admin/dashboard snapshots.
+#[derive(Debug, Clone)]
+pub struct QueueInfo {
+    pub request_id: RequestId,
+    pub profile: ProfileId,
+    pub session_label: Option<String>,
+    pub age_ms: u64,
+    pub reason: WaitReason,
+    pub time_left_ms: u64,
+}
+
+/// Read-only per-backend view for admin/dashboard snapshots.
+#[derive(Debug, Clone)]
+pub struct BackendInfo {
+    pub backend_id: BackendId,
+    pub health: crate::monitor::NodeHealth,
+    pub active: usize,
+    pub max_parallel: u32,
+    pub quality_rank: u32,
+    pub quantization: Option<String>,
+}
+
+/// One consistent, immutable snapshot for dashboard/admin reads. Snapshots
+/// can never reserve or release capacity (architecture invariant 9).
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub active: usize,
+    pub queued: usize,
+    pub backends: Vec<BackendInfo>,
+    pub queue: Vec<QueueInfo>,
+    pub recent: VecDeque<ActivityEntry>,
+}
+
+/// Bounded capacity of the activity ring buffer.
+pub const ACTIVITY_RING_MAX: usize = 128;
+
+/// Newtype wrapper keeping activity entries bounded on push.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityRing {
+    entries: VecDeque<ActivityEntry>,
+}
+
+impl ActivityRing {
+    pub fn push(&mut self, entry: ActivityEntry) {
+        if self.entries.len() == ACTIVITY_RING_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+    pub fn entries(&self) -> &VecDeque<ActivityEntry> {
+        &self.entries
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}

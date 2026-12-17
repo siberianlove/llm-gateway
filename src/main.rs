@@ -12,8 +12,10 @@ mod backend;
 mod config;
 mod error;
 mod monitor;
+mod scheduler;
 #[cfg(test)]
 mod testutil;
+mod types;
 
 use std::path::PathBuf;
 use std::sync::Arc;

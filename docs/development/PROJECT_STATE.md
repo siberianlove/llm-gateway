@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `4 — Request lifecycle, session registry, and queue`
-- Last updated: `2026-12-17 18:30 +05`
+- Current phase: `5 — Scheduler and profile policies`
+- Last updated: `2026-12-17 19:30 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -29,8 +29,9 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 1: architecture frozen — ADR-001..ADR-014 written; requirement→module→acceptance mapping in `IMPLEMENTATION_PLAN.md`.
   - Phase 2: crate skeleton, validated YAML config (23 unit tests), OpenAI error taxonomy, CLI (--config/--check-config/--version), sample config, server skeleton with /healthz + graceful shutdown. fmt/clippy/test green; binary smoke-tested.
   - Phase 3: `src/backend.rs` (BackendClient: JSON chat + SSE byte passthrough, cancellation, header allowlist, error mapping), `src/monitor.rs` (health probe with backoff, failure/recovery thresholds, optional /slots + /metrics that never affect health, Prometheus parser), `src/testutil.rs` mock upstream helper. 14 new tests; total 37 passed.
+  - Phase 4: `src/types.rs` (request state machine, SubmitEvent protocol, bounded activity ring), `src/scheduler/affinity.rs` (session-key precedence per ADR-006, normalization, keyed digest, TTL map), `src/scheduler/queue.rs` (bounded FIFO with priority + aging, per-session cap, deadline sweep), `src/scheduler/mod.rs` (single-owner actor: mpsc commands, atomic reservations, session gate, affinity, activity ring, shutdown drain; SubmitEvent channel: acceptance + terminal events per ADR-005/007). 30 new tests; total 67 passed. Deterministic concurrency tests prove: no double reservation under race, same-session serialization, queue recovery after node health change, cancel removal, bounded queue rejection (429 semantics), exactly-once reservation release, starvation-free aging, affinity as tie-breaker that never pins a busy backend.
 - Verification run:
-  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 37 passed, 0 failed — all OK; see WORK_LOG Session 2.
+  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 67 passed, 0 failed — all OK; see WORK_LOG Session 3.
 - Known gaps / blockers:
   - No reachable llama.cpp node right now (skill example IPs unresponsive, no local llama-server). Real-node smoke deferred to Phase 10 manual checklist; automated tests use mock upstreams.
   - reqwest 0.13 streaming verified at client level only; SSE edge cases (split frames, backpressure) land in Phase 6.
@@ -39,11 +40,11 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 4: request state machine, bounded global queue (timeouts, fairness/aging), session affinity map with TTL + per-session serialization, RAII slot reservation; deterministic concurrency tests per the plan's Phase 4 exit gate.
+3. Continue with Phase 5: profile selectors (`quality`, `balanced`, `throughput`) with synthetic node states and fake time; profile listing data for `/v1/models`; decision explanation for diagnostics. The Phase-4 selection hook is `select_backend()` in `src/scheduler/mod.rs` (currently rank+affinity+utilization); per-strategy scoring replaces it behind the same signature.
 
 ## Next action
 
-`Phase 4: request lifecycle, session registry, and queue.`
+`Phase 5: scheduler and profile policies (quality/balanced/throughput selectors, model listing, decision explanations).`
 
 ## Risks / assumptions to verify
 
