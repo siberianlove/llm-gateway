@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `10 — Full verification + handoff` (code cleanup done; real-node smoke pending hardware)
-- Last updated: `2026-12-17 23:10 +05`
+- Current phase: `10 — Full verification + handoff` (cleanup + backend auth + CI done; real-node smoke pending)
+- Last updated: `2026-12-17 22:20 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -36,21 +36,24 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 8: `src/api/ui.rs` + embedded `src/api/ui/index.html` — `/ui` dashboard (include_str!, no external runtime): Overview/Nodes/Queue/Activity/Profiles views, 2s polling, token prompt, all-nodes-unavailable banner, zero-data states. Shell public (no secrets), data endpoints bearer-protected. 2 new tests; total 104 passed; live browser-verified.
   - Phase 9: request-body limit enforced (`DefaultBodyLimit` + `body_limit_envelope` middleware → 413 + OpenAI `request_too_large` envelope; `PayloadTooLarge` not retryable), timeout matrix proven (queue-wait budget independent of total deadline), log-redaction audit clean (no prompts/tokens/raw sessions; sessions only via keyed-digest label), CORS decided none-by-default (same-origin surface), `README.md` operational docs, ADR-018. Admin-auth live verification closed: correct-token → 200 / no+wrong → 401 over real HTTP (Session 7's "401 with correct token" confirmed a tooling redaction artifact, not a gateway bug). 2 new tests; total 106 passed.
   - Phase 10 (code cleanup): resolved temporary allowances — removed unused direct `tower-http` dep + `unused_dependencies` lint block, removed genuinely dead code (`as_str`, `from_backend`, `with_client`, `is_terminal`), wired `routable_profiles` into `/v1/models` (routable-ids-only), replaced the stale dead-code allow with a scoped documented justification. clippy -D warnings clean; 106 passed.
+  - Phase 10 (backend auth, ADR-019): per-backend `authorization` / `authorization_env` (verbatim `Authorization` header value; YAML wins, env fallback; control characters rejected at validation). Applied to health probe, `/slots`, `/metrics`, and chat (stream + non-stream). Never logged; `/admin/config` exposes only `authorization_configured` (boolean). 6 new tests; 112 passed. Unblocks the real-node smoke against the auth-protected endpoint.
+  - Phase 10 (CI): `.github/workflows/ci.yml` — fmt/clippy/test on linux x64+arm64, macOS arm64+x64, Windows x64+arm64, plus release LTO build (`--locked`) on linux x64.
 - Verification run:
-  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 106 passed, 0 failed — all OK; see WORK_LOG Sessions 8–9.
+  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 112 passed, 0 failed — all OK; see WORK_LOG Sessions 8–10.
 - Known gaps / blockers:
-  - **Real-node smoke (Phase 10, hardware-blocked):** no reachable llama.cpp node in this environment. Run against a real `llama-server` before tagging: `/health` 200, `/slots` + `/metrics` captured when present, a live `/v1/chat/completions` (stream + non-stream), dashboard showing real node health.
+  - **Real-node smoke (Phase 10):** no local llama.cpp node, but the user-provided auth-protected endpoint `https://llm.siberianlove.ru` (model `gpt-oss-20b`, Hermes provider) is a valid smoke target now that backend auth exists (ADR-019). Remaining: run the checklist below against it (probe 200, live non-stream + stream completion, queue/observability as applicable), then tag.
+  - CI matrix first run happens on push; watch for platform-specific failures (expected: none — pure-Rust deps, rustls, cfg-guarded signals).
   - Temporary `#![allow(dead_code)]` retained deliberately (scoped, documented in `main.rs`): bin crate with test-exercised helpers + documented domain-model surface; genuinely dead code was removed.
 
 ## Exact resume instructions
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 10: code cleanup is done (dead code + allowances resolved). Remaining: run the real `llama-server` smoke against a reachable node (health/slots/metrics + a live chat completion), then final docs sweep (PROJECT_STATE → DONE, ACCEPTANCE sign-off) and tag + handoff summary.
+3. Continue with Phase 10: code cleanup, backend auth (ADR-019), and CI are done. Remaining: run the real-node smoke against `https://llm.siberianlove.ru` (auth-protected; use `authorization_env`), then final docs sweep (PROJECT_STATE → DONE, ACCEPTANCE sign-off) and tag + handoff summary.
 
 ## Next action
 
-`Phase 10 (remaining): real-node smoke against a reachable llama.cpp node, then final docs sweep + tag/handoff.`
+`Phase 10 (remaining): real-node smoke against https://llm.siberianlove.ru (backend auth ADR-019), then final docs sweep + tag/handoff.`
 
 ## Risks / assumptions to verify
 

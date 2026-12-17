@@ -76,6 +76,7 @@ mod tests {
                 },
                 slots_path: None,
                 metrics_path: None,
+                authorization: None,
             }],
             profiles: vec![ProfileConfig {
                 id: "p1".into(),

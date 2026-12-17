@@ -91,15 +91,16 @@ pub struct RawAdmin {
     pub insecure_admin_exposure: bool,
 }
 
-/// Resolve the effective admin token: the YAML value wins; otherwise read
-/// the environment variable named by `admin.token_env`. Pure function for
-/// testability (no direct env access inside).
-fn resolve_admin_token(
-    yaml_token: Option<&str>,
+/// Resolve a secret that may come from YAML or an environment variable:
+/// the YAML value wins; otherwise read the environment variable named by
+/// `*_env`. Shared by `admin.token` and per-backend `authorization`
+/// (ADR-019). Pure function for testability (no direct env access inside).
+fn resolve_secret(
+    yaml_value: Option<&str>,
     env_name: Option<&str>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let t = yaml_token.map(str::trim).filter(|t| !t.is_empty());
+    let t = yaml_value.map(str::trim).filter(|t| !t.is_empty());
     if let Some(t) = t {
         return Some(t.to_string());
     }
@@ -185,6 +186,16 @@ pub struct RawBackend {
     pub slots_path: Option<String>,
     #[serde(default = "default_metrics_path")]
     pub metrics_path: Option<String>,
+    /// Verbatim `Authorization` header value sent to this backend (ADR-019).
+    /// A literal is supported for convenience; prefer `authorization_env`
+    /// so the secret stays out of the YAML file.
+    #[serde(default)]
+    pub authorization: Option<String>,
+    /// Name of an environment variable holding the `Authorization` header
+    /// value, used when `authorization` is unset (same precedence as
+    /// `admin.token`: YAML wins, env is the fallback).
+    #[serde(default)]
+    pub authorization_env: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,6 +316,10 @@ pub struct BackendConfig {
     pub health: HealthConfig,
     pub slots_path: Option<String>,
     pub metrics_path: Option<String>,
+    /// Resolved verbatim `Authorization` header value (ADR-019): YAML literal
+    /// or the `authorization_env` environment variable. Never logged, never
+    /// rendered by `/admin/config` (only a boolean flag is exposed there).
+    pub authorization: Option<String>,
 }
 
 impl BackendConfig {
@@ -463,6 +478,21 @@ impl RawConfig {
                 .or_else(|| rb.model_family.clone())
                 .unwrap_or_else(|| rb.id.clone());
 
+            // ADR-019: resolve the backend Authorization value (YAML wins,
+            // env fallback) and reject values that cannot form a header.
+            let authorization = resolve_secret(
+                rb.authorization.as_deref(),
+                rb.authorization_env.as_deref(),
+                |name| std::env::var(name).ok(),
+            );
+            if let Some(v) = authorization.as_deref()
+                && v.chars().any(|c| c.is_ascii_control())
+            {
+                errors.push(format!(
+                    "{ctx}: authorization must not contain control characters"
+                ));
+            }
+
             backends.push(BackendConfig {
                 id: rb.id.clone(),
                 endpoint,
@@ -481,6 +511,7 @@ impl RawConfig {
                 },
                 slots_path: rb.slots_path.clone(),
                 metrics_path: rb.metrics_path.clone(),
+                authorization,
             });
         }
 
@@ -583,7 +614,7 @@ impl RawConfig {
         if self.server.request_body_limit_bytes < 1024 {
             errors.push("server.request_body_limit_bytes must be >= 1024".into());
         }
-        let admin_token = resolve_admin_token(
+        let admin_token = resolve_secret(
             self.admin.token.as_deref(),
             self.admin.token_env.as_deref(),
             |name| std::env::var(name).ok(),
@@ -980,7 +1011,7 @@ profiles:
     }
 
     #[test]
-    fn resolve_admin_token_precedence() {
+    fn resolve_secret_precedence() {
         let env = |name: &str| -> Option<String> {
             match name {
                 "LLM_GATEWAY_ADMIN_TOKEN" => Some("from-env".into()),
@@ -990,26 +1021,51 @@ profiles:
         };
         // YAML wins over env.
         assert_eq!(
-            resolve_admin_token(Some("from-yaml"), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            resolve_secret(Some("from-yaml"), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
             Some("from-yaml".into())
         );
         // Env fallback when YAML unset/empty.
         assert_eq!(
-            resolve_admin_token(None, Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            resolve_secret(None, Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
             Some("from-env".into())
         );
         assert_eq!(
-            resolve_admin_token(Some("  "), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
+            resolve_secret(Some("  "), Some("LLM_GATEWAY_ADMIN_TOKEN"), env),
             Some("from-env".into())
         );
         // Missing env var or empty value -> no token.
-        assert_eq!(resolve_admin_token(None, Some("UNSET_VAR"), env), None);
-        assert_eq!(resolve_admin_token(None, Some("EMPTY_VAR"), env), None);
-        assert_eq!(resolve_admin_token(None, None, env), None);
+        assert_eq!(resolve_secret(None, Some("UNSET_VAR"), env), None);
+        assert_eq!(resolve_secret(None, Some("EMPTY_VAR"), env), None);
+        assert_eq!(resolve_secret(None, None, env), None);
         // Whitespace trimmed.
-        assert_eq!(
-            resolve_admin_token(Some(" tok "), None, env),
-            Some("tok".into())
-        );
+        assert_eq!(resolve_secret(Some(" tok "), None, env), Some("tok".into()));
+    }
+
+    /// ADR-019: a literal `authorization` is accepted and stored verbatim.
+    #[test]
+    fn backend_authorization_literal_accepted() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, authorization: "Bearer tok"}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("valid config");
+        assert_eq!(cfg.backends[0].authorization.as_deref(), Some("Bearer tok"));
+    }
+
+    /// ADR-019: values that cannot form an HTTP header are rejected at
+    /// validation time (the error never echoes the value).
+    #[test]
+    fn backend_authorization_control_chars_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, authorization: "Bearer bad\nvalue"}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("authorization")));
+        assert!(!errs.iter().any(|e| e.contains("bad")));
     }
 }

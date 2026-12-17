@@ -130,6 +130,8 @@ pub async fn config_dump(State(state): State<Arc<AppState>>) -> impl IntoRespons
             "health_path": b.health.path,
             "slots_path": b.slots_path,
             "metrics_path": b.metrics_path,
+            // ADR-019: presence flag only — the value itself is never rendered.
+            "authorization_configured": b.authorization.is_some(),
         })).collect::<Vec<_>>(),
         "profiles": c.profiles.iter().map(|p| json!({
             "id": p.id,
@@ -181,6 +183,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            authorization: None,
         }
     }
 
@@ -351,6 +354,40 @@ mod tests {
         // Sanity: the dump still contains the allowlisted fields.
         assert_eq!(v["backends"][0]["id"], "b1");
         assert_eq!(v["profiles"][0]["id"], "p1");
+    }
+
+    /// ADR-019: a backend's authorization value is never rendered by
+    /// `/admin/config`; only a boolean presence flag is exposed.
+    #[tokio::test]
+    async fn admin_config_dump_never_renders_backend_authorization() {
+        let mut b = backend_cfg("b1", "http://127.0.0.1:9".into(), 1, 1);
+        b.authorization = Some("backend-secret-value".into());
+        let base = spawn_gateway(config_with(
+            vec![b],
+            vec![ProfileConfig {
+                id: "p1".into(),
+                display_name: "p1".into(),
+                strategy: Strategy::Quality,
+                targets: vec!["b1".into()],
+                max_rank: None,
+                wait_for_better_model_ms: 0,
+                queue_priority: 0,
+            }],
+            None,
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let v: serde_json::Value = client
+            .get(format!("{base}/admin/config"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rendered = v.to_string();
+        assert!(!rendered.contains("backend-secret-value"));
+        assert_eq!(v["backends"][0]["authorization_configured"], true);
     }
 
     #[tokio::test]

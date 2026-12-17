@@ -44,6 +44,11 @@ backends:
     # Optional observations (absence never marks a node offline):
     slots_path: "/slots"
     metrics_path: "/metrics"
+    # Optional upstream auth (sent verbatim as `Authorization` on health,
+    # slots, metrics, and chat requests). Prefer `authorization_env` so the
+    # secret stays out of this file; a YAML literal wins when both are set.
+    # authorization: "Bearer <token>"
+    # authorization_env: "PC1_AUTHORIZATION"
 
   - id: pc2
     endpoint: "http://192.168.1.11:8080"

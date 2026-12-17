@@ -628,6 +628,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            authorization: None,
         }
     }
 
@@ -819,6 +820,57 @@ mod tests {
         let v: Value = resp.json().await.unwrap();
         // Upstream body passed through byte-for-byte (usage preserved).
         assert_eq!(v["usage"]["total_tokens"], 8);
+        assert_eq!(v["choices"][0]["message"]["content"], "pong");
+        token.cancel();
+    }
+
+    /// ADR-019: end-to-end, chat requests carry the backend's configured
+    /// Authorization header; the upstream requires it.
+    #[tokio::test]
+    async fn chat_forwards_backend_authorization() {
+        use axum::response::IntoResponse;
+        async fn guarded(
+            headers: axum::http::HeaderMap,
+            Json(body): Json<Value>,
+        ) -> axum::response::Response {
+            let ok = headers.get("authorization").and_then(|v| v.to_str().ok())
+                == Some("Bearer gw-token");
+            if ok {
+                axum::Json(json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "model": body.get("model").cloned().unwrap_or(Value::Null),
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+                .into_response()
+            } else {
+                axum::http::StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
+        let up = spawn_mock(
+            axum::Router::new().route("/v1/chat/completions", axum::routing::post(guarded)),
+        )
+        .await;
+        let mut backend = backend_cfg("b1", format!("http://{up}"), 1, 1);
+        backend.authorization = Some("Bearer gw-token".into());
+        let cfg = config_with(
+            vec![backend],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
         assert_eq!(v["choices"][0]["message"]["content"], "pong");
         token.cancel();
     }

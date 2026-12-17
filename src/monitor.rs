@@ -193,6 +193,20 @@ fn target_interval(targets: &[MonitorTarget]) -> Duration {
         .unwrap_or(Duration::from_secs(10))
 }
 
+/// GET with the backend's configured `Authorization` header applied (ADR-019),
+/// if any. Invalid values are skipped by `auth_header_value` (never logged).
+fn get_authed(
+    http: &reqwest::Client,
+    backend: &BackendConfig,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    let req = http.get(url);
+    match crate::backend::auth_header_value(backend.authorization.as_deref()) {
+        Some(hv) => req.header(reqwest::header::AUTHORIZATION, hv),
+        None => req,
+    }
+}
+
 /// Probe a single backend once and update its state. Exposed for tests.
 pub async fn probe_once(http: &reqwest::Client, backend: &BackendConfig, states: &NodeStates) {
     if !backend.enabled {
@@ -200,7 +214,11 @@ pub async fn probe_once(http: &reqwest::Client, backend: &BackendConfig, states:
     }
     let url = format!("{}{}", backend.base_url(), backend.health.path);
     let started = SystemTime::now();
-    let result = tokio::time::timeout(backend.health.probe_timeout, http.get(&url).send()).await;
+    let result = tokio::time::timeout(
+        backend.health.probe_timeout,
+        get_authed(http, backend, &url).send(),
+    )
+    .await;
 
     let mut state = states
         .get(&backend.id)
@@ -269,7 +287,12 @@ fn classify_probe_err(e: &reqwest::Error) -> String {
 async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state: &mut NodeState) {
     if let Some(path) = &backend.slots_path {
         let url = format!("{}{}", backend.base_url(), path);
-        match tokio::time::timeout(backend.health.probe_timeout, http.get(&url).send()).await {
+        match tokio::time::timeout(
+            backend.health.probe_timeout,
+            get_authed(http, backend, &url).send(),
+        )
+        .await
+        {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
                     // Bound stored payload; raw JSON kept for display only.
@@ -285,7 +308,12 @@ async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state
     }
     if let Some(path) = &backend.metrics_path {
         let url = format!("{}{}", backend.base_url(), path);
-        match tokio::time::timeout(backend.health.probe_timeout, http.get(&url).send()).await {
+        match tokio::time::timeout(
+            backend.health.probe_timeout,
+            get_authed(http, backend, &url).send(),
+        )
+        .await
+        {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
                     state.metrics = parse_prometheus_samples(&text, MAX_METRIC_SAMPLES);
@@ -382,6 +410,7 @@ mod tests {
             },
             slots_path: Some("/slots".into()),
             metrics_path: Some("/metrics".into()),
+            authorization: None,
         }
     }
 
@@ -397,6 +426,37 @@ mod tests {
         let s = states.get("n1").await.unwrap();
         assert_eq!(s.health, NodeHealth::Healthy);
         assert!(s.probe_latency.is_some());
+    }
+
+    /// ADR-019: health probes send the configured Authorization header;
+    /// the same endpoint rejects probes without it.
+    #[tokio::test]
+    async fn probe_sends_configured_authorization() {
+        let app = Router::new().route(
+            "/health",
+            get(|headers: axum::http::HeaderMap| async move {
+                let ok = headers.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some("Bearer probe-token");
+                if ok {
+                    (axum::http::StatusCode::OK, "ok")
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, "nope")
+                }
+            }),
+        );
+        let addr = spawn_mock(app).await;
+        let mut backend = backend_with(addr.port(), "n1");
+        backend.authorization = Some("Bearer probe-token".into());
+        let states = NodeStates::new(&["n1".to_string()]);
+        let http = reqwest::Client::new();
+        probe_once(&http, &backend, &states).await;
+        assert_eq!(states.get("n1").await.unwrap().health, NodeHealth::Healthy);
+
+        // Without the header the same endpoint rejects -> not healthy.
+        backend.authorization = None;
+        let states2 = NodeStates::new(&["n1".to_string()]);
+        probe_once(&http, &backend, &states2).await;
+        assert_ne!(states2.get("n1").await.unwrap().health, NodeHealth::Healthy);
     }
 
     #[tokio::test]

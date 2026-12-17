@@ -303,3 +303,31 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 **Remaining for Phase 10 (blocked on hardware):** real `llama-server` smoke (health/slots/metrics + live chat completion). No reachable llama.cpp node in this environment; to be run as a manual checklist against a real deployment before the tag.
 
 **Next action:** final docs sweep + handoff (PROJECT_STATE, real-node manual checklist, tag) — pending a decision on whether to finalize handoff docs now with the real-node smoke as a documented manual step.
+
+## Session 10, 2026-12-17 — Phase 10 (backend auth + CI)
+
+**Scope:** (a) per-backend upstream `Authorization` support so auth-protected backends (the smoke target `https://llm.siberianlove.ru` returned 401) can be used as gateway nodes; (b) GitHub Actions CI across linux/macOS/Windows × x64/arm64.
+
+**Files added/changed**
+- `src/config.rs`: `RawBackend.authorization` / `authorization_env` + `BackendConfig.authorization`; `resolve_admin_token` generalised to `resolve_secret` (shared by admin token and backend auth; YAML wins, env fallback, trim/empty-ignored); validation rejects ASCII control characters in the header value (error never echoes the value).
+- `src/backend.rs`: `auth_header_value()` helper (invalid values skipped with a value-free warning); `Authorization` applied in `chat()` and `chat_stream()`; module doc updated.
+- `src/monitor.rs`: `get_authed()` helper; auth applied to health probe, `/slots`, and `/metrics` fetches.
+- `src/api/admin.rs`: `/admin/config` renders only `authorization_configured` (boolean); value never rendered.
+- Test fixtures (7 construction sites) gained `authorization: None`.
+- New tests (+6, total 112): `chat_sends_configured_authorization` (200 with header / 401 without, same mock), `probe_sends_configured_authorization`, `chat_forwards_backend_authorization` (end-to-end through the gateway HTTP surface), `admin_config_dump_never_renders_backend_authorization`, `backend_authorization_literal_accepted`, `backend_authorization_control_chars_rejected`; `resolve_admin_token_precedence` renamed → `resolve_secret_precedence`.
+- `docs/development/DECISIONS.md`: ADR-019. `TEST_MATRIX.md`: +3 rows (proxy auth forwarding, config resolution/validation, admin-dump no-leak).
+- `examples/gateway.yaml` + `README.md`: documented `authorization` / `authorization_env` (env preferred; literal discouraged); README CI section.
+- `.github/workflows/ci.yml` (new): fmt --check + clippy -D warnings + test on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, `macos-15-intel`, `windows-latest`, `windows-11-arm`; plus `cargo build --release --locked` (LTO) on linux x64; concurrency cancel-in-progress; rust-cache.
+
+**Verification**
+- `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` → 0; `cargo test` → **112 passed, 0 failed** (+6).
+- CI matrix not yet observed green (first run happens on push to `origin/main`).
+
+**Decisions / deviations**
+- Auth value is a verbatim header value (scheme included, e.g. `Bearer <token>`) rather than a bare token + implicit scheme — maximum compatibility with proxies that expect `Basic` or custom schemes; documented as such.
+- The endpoint under test is `https://llm.siberianlove.ru` (origin only): the gateway builds `https://llm.siberianlove.ru/v1/chat/completions` from `CHAT_PATH`, matching the OpenAI-style base URL `…/v1` used by the Hermes provider config. `health.path` is configurable per backend if `/health` is not routed by the proxy.
+
+**Risks / notes**
+- Real-node smoke against the protected endpoint is still pending (next action); it exercises the new auth path end-to-end (probe 200 + live completion).
+
+**Next action:** real-node smoke against `https://llm.siberianlove.ru` (backend auth + health + live completion), then final docs sweep + tag/handoff.

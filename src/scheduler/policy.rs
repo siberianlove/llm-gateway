@@ -382,6 +382,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            authorization: None,
         }
     }
 

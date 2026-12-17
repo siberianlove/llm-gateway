@@ -95,7 +95,7 @@ server:            # bind, request body limit, shutdown grace
 admin:             # token / token_env / insecure_admin_exposure
 defaults:          # queue + timeout defaults
 session_header:    # optional explicit session header name
-backends:          # llama-server nodes (id, endpoint, model, quant, rank, capacity)
+backends:          # llama-server nodes (id, endpoint, model, quant, rank, capacity, optional auth)
 profiles:          # routing profiles (quality/balanced/throughput) + strategy
 aliases:           # optional bare-name -> profile mapping
 ```
@@ -117,6 +117,36 @@ Key defaults (overridable):
 | `backends[].health.failure_threshold` | `3` | consecutive failures → unavailable |
 | `backends[].health.recovery_threshold` | `1` | consecutive successes → healthy |
 | `profiles[].wait_for_better_model_ms` | `60000` | quality wait budget before fallback |
+
+### Backend authentication
+
+Backends can require an `Authorization` header (reverse proxies, gated
+inference endpoints). Per backend:
+
+```yaml
+backends:
+  - id: secure-node
+    endpoint: "https://inference.example.com"
+    authorization_env: "SECURE_NODE_AUTH"   # preferred: secret stays in the env
+    # authorization: "Bearer <token>"       # literal wins if both are set; discouraged
+```
+
+- The value is sent **verbatim** as the `Authorization` header on every
+  upstream request for that backend: health probe, `/slots`, `/metrics`, and
+  chat completions (stream + non-stream).
+- Resolution precedence mirrors `admin.token`: YAML literal wins, the
+  environment variable named by `authorization_env` is the fallback.
+- The value is never logged and never rendered by `/admin/config` (only a
+  boolean `authorization_configured` flag is exposed there).
+- Values containing ASCII control characters are rejected at config
+  validation (header-injection defence).
+
+Recommended: keep the secret in the environment, not in YAML.
+
+```sh
+export SECURE_NODE_AUTH='***'
+./target/release/llm-gateway -c gateway.yaml
+```
 
 ### Quality ranking is user-controlled
 
@@ -157,6 +187,23 @@ serialization.
 - **Supported surface.** Only the OpenAI-compatible endpoints listed above are
   implemented. Other `/v1/*` paths return a `501` stub.
 
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `cargo fmt --check`,
+`cargo clippy --all-targets --all-features -- -D warnings`, and the full test
+suite on every push/PR across the supported platform matrix:
+
+| Platform | Arch | Runner |
+| --- | --- | --- |
+| Linux | x64 | `ubuntu-latest` |
+| Linux | arm64 | `ubuntu-24.04-arm` |
+| macOS | arm64 | `macos-latest` |
+| macOS | x64 (Intel) | `macos-15-intel` |
+| Windows | x64 | `windows-latest` |
+| Windows | arm64 | `windows-11-arm` |
+
+Plus a `cargo build --release --locked` job (LTO release build) on Linux x64.
+
 ## Project status & checkpoints
 
 This project is developed against a checkpoint protocol. The authoritative,
@@ -164,7 +211,7 @@ up-to-date records live in [`docs/development/`](docs/development/):
 
 - `PROJECT_STATE.md` — current phase, status, exact resume instructions.
 - `IMPLEMENTATION_PLAN.md` — phase table and requirement→module mapping.
-- `DECISIONS.md` — ADR-001…ADR-018 (architecture and security decisions).
+- `DECISIONS.md` — ADR-001…ADR-019 (architecture and security decisions).
 - `WORK_LOG.md` — per-session work log.
 - `TEST_MATRIX.md` — requirement→test coverage.
 - `ACCEPTANCE.md` — acceptance checklist.

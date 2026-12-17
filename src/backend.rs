@@ -3,13 +3,15 @@
 //! Forwards OpenAI-shaped chat completion requests to `llama-server` nodes.
 //! Per ADR-010 requests are constructed from an allowlist — client headers are
 //! never blind-forwarded, and the upstream `model` field is replaced with the
-//! deployment's configured `backend_model`.
+//! deployment's configured `backend_model`. Per ADR-019 a per-backend
+//! `Authorization` header value may be configured; it is sent verbatim to
+//! health, slots, metrics, and chat requests and is never logged.
 
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -71,6 +73,10 @@ impl BackendClient {
             .header(ACCEPT, "application/json")
             .json(&body);
         let builder = apply_extra_headers(builder, extra_headers);
+        let builder = match auth_header_value(backend.authorization.as_deref()) {
+            Some(hv) => builder.header(AUTHORIZATION, hv),
+            None => builder,
+        };
 
         let fut = self.http.execute(
             builder
@@ -113,6 +119,10 @@ impl BackendClient {
             .header(ACCEPT, "text/event-stream")
             .json(&body);
         let builder = apply_extra_headers(builder, extra_headers);
+        let builder = match auth_header_value(backend.authorization.as_deref()) {
+            Some(hv) => builder.header(AUTHORIZATION, hv),
+            None => builder,
+        };
 
         let fut = self.http.execute(
             builder
@@ -136,6 +146,20 @@ impl BackendClient {
             status,
             stream: resp,
         })
+    }
+}
+
+/// ADR-019: parse the configured backend `Authorization` value into a header
+/// value. Invalid values are rejected at config-validation time; at runtime
+/// they are skipped with a warning that never includes the value itself.
+pub fn auth_header_value(authorization: Option<&str>) -> Option<HeaderValue> {
+    let value = authorization.map(str::trim).filter(|v| !v.is_empty())?;
+    match HeaderValue::from_str(value) {
+        Ok(hv) => Some(hv),
+        Err(_) => {
+            warn!("backend authorization value is not a valid header; skipping");
+            None
+        }
     }
 }
 
@@ -229,6 +253,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            authorization: None,
         }
     }
 
@@ -265,6 +290,52 @@ mod tests {
         assert_eq!(out["id"], "chatcmpl-1");
         // model rewritten to backend_model (ADR-010)
         assert_eq!(out["model"], "test-model-upstream");
+    }
+
+    /// ADR-019: the configured Authorization value is sent verbatim upstream;
+    /// the same endpoint rejects requests without it.
+    #[tokio::test]
+    async fn chat_sends_configured_authorization() {
+        use axum::response::IntoResponse;
+        async fn guarded(
+            headers: axum::http::HeaderMap,
+            Json(body): Json<serde_json::Value>,
+        ) -> axum::response::Response {
+            let ok = headers.get("authorization").and_then(|v| v.to_str().ok())
+                == Some("Bearer test-token");
+            if ok {
+                axum::Json(serde_json::json!({
+                    "id": "chatcmpl-1",
+                    "model": body["model"].clone(),
+                    "object": "chat.completion",
+                }))
+                .into_response()
+            } else {
+                axum::http::StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
+        let app = axum::Router::new().route(CHAT_PATH, post(guarded));
+        let addr = spawn_mock(app).await;
+        let client = BackendClient::new(std::time::Duration::from_secs(2));
+        let mut backend = test_backend(addr.port());
+        backend.authorization = Some("Bearer test-token".into());
+
+        let cancel = CancellationToken::new();
+        let body = serde_json::json!({"model": "some-profile", "messages": []});
+        let out = client.chat(&backend, body, &cancel, None).await.unwrap();
+        assert_eq!(out["id"], "chatcmpl-1");
+
+        // Same upstream rejects when the header is absent.
+        backend.authorization = None;
+        let body = serde_json::json!({"model": "some-profile", "messages": []});
+        let err = client
+            .chat(&backend, body, &cancel, None)
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::Upstream { status, .. } => assert_eq!(status, 401),
+            _ => panic!("expected upstream 401"),
+        }
     }
 
     async fn upstream_error_handler() -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
