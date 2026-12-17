@@ -58,6 +58,9 @@ pub enum GatewayError {
     /// Too many pending requests for one session (`max_per_session_pending`);
     /// retryable with backoff.
     SessionPendingLimit { retry_after_secs: u64 },
+    /// Request body exceeds `server.request_body_limit_bytes` (Phase 9);
+    /// the client must send a smaller body. Not retryable as-is.
+    PayloadTooLarge { limit_bytes: u64 },
     /// Gateway is shutting down; retryable.
     ShuttingDown,
     /// Queue wait or total request timeout expired.
@@ -106,6 +109,11 @@ impl GatewayError {
                 "server_error",
             )
             .with_code("session_pending_limit"),
+            GatewayError::PayloadTooLarge { limit_bytes } => ApiError::new(
+                format!("Request body exceeds the configured limit of {limit_bytes} bytes"),
+                "invalid_request_error",
+            )
+            .with_code("request_too_large"),
             GatewayError::ShuttingDown => ApiError::new(
                 "The gateway is shutting down; new requests are not accepted",
                 "server_error",

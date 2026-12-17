@@ -14,7 +14,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | DONE | 8 API integration tests + retry/disconnect/guards (WORK_LOG S5) |
 | 7 | Admin APIs, metrics, bounded activity | DONE | Snapshot consistency + privacy tests |
 | 8 | Embedded web UI | DONE | Active counts and total queue shown correctly |
-| 9 | Resilience, security, shutdown, docs | NOT STARTED | Failure/security/shutdown checks |
+| 9 | Resilience, security, shutdown, docs | DONE | Body-limit 413 + timeout-matrix tests (106 green), redaction audit, CORS-none decision, README, ADR-018 (WORK_LOG S8) |
 | 10 | Full verification and handoff | NOT STARTED | Acceptance matrix and runnable instructions |
 
 ## Phase 0 — Repository discovery and baseline (facts)
@@ -106,6 +106,7 @@ Requirement → module mapping:
 ### Phase 9 — Resilience, security, polish
 - Files: shutdown drain, admin auth middleware, timeout matrix, log redaction review, README.
 - Exit: bounded everything; loopback default; graceful shutdown releases reservations; docs complete.
+- **DONE (WORK_LOG Session 8):** request-body limit enforced (`DefaultBodyLimit` + `body_limit_envelope` → 413 + `request_too_large` envelope, ADR-018); timeout matrix proven (queue-wait budget independent of total deadline); log-redaction audit clean (no prompts/tokens/raw sessions); CORS decided none-by-default (same-origin surface); `README.md` operational docs; ADR-018. Admin-auth live verification closed (correct→200 / no+wrong→401 over real HTTP; Session 7's "401 with correct token" was a tooling redaction artifact). 106 tests green.
 
 ### Phase 10 — Full verification and handoff
 - fmt/clippy/test all pass; acceptance matrix filled with evidence; real-node smoke checklist (manual) documented; PROJECT_STATE → COMPLETE.

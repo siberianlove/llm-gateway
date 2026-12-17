@@ -1,0 +1,177 @@
+# Rust LLM Gateway
+
+A single-process, OpenAI-compatible gateway in front of multiple `llama.cpp`
+(`llama-server`) nodes. Clients see one endpoint and a set of **model routing
+profiles** (`quality` / `balanced` / `throughput`); the gateway owns a bounded
+in-memory queue, soft per-chat node affinity, and a load/quality-aware
+scheduler, then streams responses back with byte-for-byte SSE passthrough.
+
+No Redis, no database, no message broker, no Kubernetes. One binary, one
+config file, one process.
+
+> **Honest scope:** this is **soft session affinity + load/quality-aware
+> scheduling**. It is *not* "KV-cache aware" — a remembered backend is a hint,
+> never a guarantee of a KV-cache hit.
+
+## Build
+
+Requires a stable Rust toolchain (developed on 1.100.x, edition 2024).
+
+```sh
+cargo build --release
+# binary: target/release/llm-gateway
+```
+
+## Run
+
+```sh
+# 1. Validate the config without starting the server
+./target/release/llm-gateway --check-config --config examples/gateway.yaml
+
+# 2. Start the gateway
+./target/release/llm-gateway --config examples/gateway.yaml
+```
+
+CLI flags:
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `-c, --config <path>` | Path to the YAML configuration | `gateway.yaml` |
+| `--check-config` | Validate the config and exit (no server) | off |
+| `-V, --version` | Print version and exit | — |
+
+Logging is controlled by `RUST_LOG` (default `info,llm_gateway=debug`):
+
+```sh
+RUST_LOG=info,llm_gateway=debug ./target/release/llm-gateway -c gateway.yaml
+```
+
+The server binds to `127.0.0.1:8080` by default (see `server.bind`). On
+`SIGTERM`/`SIGINT` it drains gracefully within `server.shutdown_grace`
+(default 30s): in-flight requests finish, the queued backlog is discarded.
+
+## Endpoints
+
+| Path | Method | Auth | Purpose |
+| --- | --- | --- | --- |
+| `/v1/models` | GET | none | OpenAI model list: routing profiles + aliases |
+| `/v1/chat/completions` | POST | none | Chat completions (streaming and non-streaming) |
+| `/ui` | GET | shell public, data via `/admin/*` | Embedded dashboard (no external assets) |
+| `/` | GET | shell public | Landing → dashboard |
+| `/healthz` | GET | none | Liveness probe |
+| `/admin/status` | GET | **bearer** | Read-only JSON snapshot (counts, nodes, queue, activity) |
+| `/admin/config` | GET | **bearer** | Allowlisted, sanitized config dump (never renders the token) |
+| `/metrics` | GET | **bearer** | Prometheus exposition |
+
+### Authentication model
+
+`/admin/*` and `/metrics` are protected by a bearer token:
+
+- Token source, in precedence order: `admin.token` (YAML) → the environment
+  variable named by `admin.token_env` (the example uses
+  `LLM_GATEWAY_ADMIN_TOKEN`).
+- `Bearer` scheme matching is case-insensitive; comparison is constant-time.
+- **No token configured → admin/metrics are reachable only when `server.bind`
+  is loopback.** A non-loopback bind without a token is rejected at config
+  validation unless `admin.insecure_admin_exposure: true`.
+- The dashboard shell (`/ui`, `/`) is public and carries no state; all data is
+  fetched from the bearer-protected `/admin/*` endpoints. The dashboard stores
+  the token in `sessionStorage`, never in the URL.
+
+Recommended: keep the token in the environment, not in YAML.
+
+```sh
+export LLM_GATEWAY_ADMIN_TOKEN='***'
+./target/release/llm-gateway -c gateway.yaml
+```
+
+## Configuration
+
+See [`examples/gateway.yaml`](examples/gateway.yaml) for a complete annotated
+example. Top-level sections:
+
+```yaml
+server:            # bind, request body limit, shutdown grace
+admin:             # token / token_env / insecure_admin_exposure
+defaults:          # queue + timeout defaults
+session_header:    # optional explicit session header name
+backends:          # llama-server nodes (id, endpoint, model, quant, rank, capacity)
+profiles:          # routing profiles (quality/balanced/throughput) + strategy
+aliases:           # optional bare-name -> profile mapping
+```
+
+Key defaults (overridable):
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `server.bind` | `127.0.0.1:8080` | loopback by default |
+| `server.request_body_limit_bytes` | `32 MiB` | oversized bodies → HTTP 413 |
+| `server.shutdown_grace` | `30s` | graceful drain window |
+| `defaults.max_queued` | `64` | bounded queue; full → 429 + `Retry-After` |
+| `defaults.queue_wait_timeout` | `300s` | max time a request may wait in queue |
+| `defaults.total_request_timeout` | `1800s` | absolute per-request deadline |
+| `defaults.max_per_session_pending` | `8` | per-session cap; exceeded → 429 |
+| `backends[].max_parallel` | `1` | concurrent reservations per node |
+| `backends[].health.probe_interval` | `10s` | health probe cadence |
+| `backends[].health.probe_timeout` | `5s` | per-probe timeout |
+| `backends[].health.failure_threshold` | `3` | consecutive failures → unavailable |
+| `backends[].health.recovery_threshold` | `1` | consecutive successes → healthy |
+| `profiles[].wait_for_better_model_ms` | `60000` | quality wait budget before fallback |
+
+### Quality ranking is user-controlled
+
+The gateway never infers that one quantization (FP8, Q4_K_M, Q4_K_XL, …) is
+universally better. Each backend carries an explicit `quality_rank`
+(**lower number = preferred**) that you assign. Profiles then select among
+their targets using that ranking under one of three strategies:
+
+- `quality` — honor the rank order; wait up to `wait_for_better_model_ms` for
+  a better-ranked node, then fall back to the best free slot.
+- `balanced` — composite score across quality and free capacity.
+- `throughput` — maximize free capacity above a floor.
+
+## Session affinity
+
+Affinity is **soft and opt-in**. A request can be tagged with a session via
+`server.session_header`, or the standard `X-Session-ID` / `X-Chat-ID` /
+`X-Conversation-ID` headers, or `metadata.session_id` in the body. The session
+id is normalized (and hashed before it is ever logged). The last successful
+backend for a session is remembered as a *tie-breaker* — it is never a hard
+pin, and a chat may move to another backend when its usual one is busy or
+down. Requests without a session id get no affinity and no per-session
+serialization.
+
+## Limitations (read before deploying)
+
+- **In-memory state.** The queue, session affinity, and counters live only in
+  process memory. A restart loses the pending queue and affinity. This is a
+  deliberate trade-off (no external store); do not run multiple gateway
+  replicas behind a load balancer expecting shared state.
+- **Same-origin only (no CORS).** The gateway serves no CORS headers. The
+  dashboard and API are meant to be reached from one origin; server-side
+  clients (Hermes, OpenCode, curl) are unaffected. If you need a cross-origin
+  or TLS front door, put a reverse proxy you control in front.
+- **Single retry, connect-level only.** A failed connect is retried once onto a
+  different backend before any response bytes are committed. This is not a
+  general retry policy.
+- **Supported surface.** Only the OpenAI-compatible endpoints listed above are
+  implemented. Other `/v1/*` paths return a `501` stub.
+
+## Project status & checkpoints
+
+This project is developed against a checkpoint protocol. The authoritative,
+up-to-date records live in [`docs/development/`](docs/development/):
+
+- `PROJECT_STATE.md` — current phase, status, exact resume instructions.
+- `IMPLEMENTATION_PLAN.md` — phase table and requirement→module mapping.
+- `DECISIONS.md` — ADR-001…ADR-018 (architecture and security decisions).
+- `WORK_LOG.md` — per-session work log.
+- `TEST_MATRIX.md` — requirement→test coverage.
+- `ACCEPTANCE.md` — acceptance checklist.
+
+Read `PROJECT_STATE.md` first if you are resuming work.
+
+## License / authoring
+
+Internal project. Developed with an AI coding agent; see the checkpoint docs
+for the decision trail behind every design choice.

@@ -27,6 +27,7 @@ impl ApiErrorResponse {
             GatewayError::SessionPendingLimit { retry_after_secs } => {
                 (StatusCode::TOO_MANY_REQUESTS, Some(*retry_after_secs))
             }
+            GatewayError::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, None),
             GatewayError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, Some(5)),
             GatewayError::Timeout {
                 which: TimeoutKind::QueueWait,

@@ -734,6 +734,26 @@ mod tests {
         max_queued: usize,
         session_cap: usize,
     ) -> Arc<GatewayConfig> {
+        make_config_with_waits(
+            backends,
+            profiles,
+            max_queued,
+            session_cap,
+            Duration::from_secs(300),
+            Duration::from_secs(1800),
+        )
+    }
+
+    /// Config variant with explicit queue-wait / total-request timeouts
+    /// (Phase 9 timeout-matrix tests).
+    fn make_config_with_waits(
+        backends: Vec<BackendConfig>,
+        profiles: Vec<crate::config::ProfileConfig>,
+        max_queued: usize,
+        session_cap: usize,
+        queue_wait: Duration,
+        total: Duration,
+    ) -> Arc<GatewayConfig> {
         Arc::new(GatewayConfig {
             server: ServerConfig {
                 bind: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -743,8 +763,8 @@ mod tests {
             admin: AdminConfig { token: None },
             defaults: DefaultsConfig {
                 max_queued,
-                queue_wait_timeout: Duration::from_secs(300),
-                total_request_timeout: Duration::from_secs(1800),
+                queue_wait_timeout: queue_wait,
+                total_request_timeout: total,
                 max_per_session_pending: session_cap,
             },
             session_header: None,
@@ -1045,6 +1065,36 @@ mod tests {
         match event(&mut rx).await {
             SubmitEvent::TimedOut => {}
             other => panic!("expected TimedOut, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn queue_wait_timeout_is_independent_of_total_deadline() {
+        // ADR-008: the queue-wait budget (`queue_wait_timeout`) is enforced
+        // independently of the absolute per-request deadline. Here the total
+        // deadline is an hour out, so only the 80ms wait budget can time the
+        // request out while it sits queued behind a down node.
+        let cfg = make_config_with_waits(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+            Duration::from_millis(80), // queue-wait budget
+            Duration::from_secs(3600), // total (far out; must NOT fire first)
+        );
+        let (h, _states, sd, join) = setup(cfg);
+        // Node down -> request stays queued; per-request deadline is an hour
+        // out, so a TimedOut event can only come from the wait budget.
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(3600)));
+        assert!(matches!(event(&mut rx).await, SubmitEvent::AcceptedQueued));
+        match event(&mut rx).await {
+            SubmitEvent::TimedOut => {}
+            other => panic!("expected TimedOut from queue-wait budget, got {other:?}"),
         }
         let snap = h.snapshot().await;
         assert_eq!(snap.queued, 0);

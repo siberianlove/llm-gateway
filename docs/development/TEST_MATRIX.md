@@ -26,6 +26,7 @@
 | API | validation errors: bad JSON 400, unknown model 404, missing/empty messages 400 | integration | PASS | api::chat::chat_validation_errors |
 | API | upstream error status preserved with OpenAI envelope | integration | PASS | api::chat::chat_upstream_error_status_preserved |
 | API | queue full -> 429 + Retry-After | integration | PASS | api::chat::chat_queue_full_returns_429_with_retry_after |
+| API | oversized body -> 413 + OpenAI envelope (request_too_large) | integration | PASS | api::chat::chat_oversized_body_returns_413_with_envelope (DefaultBodyLimit + body_limit_envelope, ADR-018) |
 | API | one retry on connect failure, on a different backend (ADR-009) | integration | PASS | api::chat::retry_on_connect_failure_uses_different_backend; policy::avoid_excludes_failed_backends |
 | API | client disconnect cancels queued request and upstream stream | integration | PASS | api::chat::stream_client_disconnect_cancels_upstream; smoke: queued request cancelled on curl disconnect |
 | API | error envelope shapes + status/Retry-After mapping | unit | PASS | api::errors::statuses_and_retry_after; error::tests |
@@ -47,6 +48,7 @@
 | Queue | backend recovery dispatches queue | integration | PASS | scheduler::tests::recovery_dispatches_queued_requests |
 | Queue | queue-full returns controlled error | integration | PASS | scheduler::tests::queue_full_rejects_with_retry_after (RejectReason::QueueFull{retry_after_secs:5}) |
 | Queue | timeout/cancel removes request | concurrency | PASS | scheduler::tests::queued_request_deadline_times_out, cancel_queued_request_removes_it, shutdown_cancels_queued_backlog; queue::tests::expired_entries_are_removed_and_returned, remove_by_id |
+| Queue | queue-wait timeout is independent of total deadline (timeout matrix) | unit | PASS | scheduler::tests::queue_wait_timeout_is_independent_of_total_deadline (short queue_wait + long total -> TimedOut from wait budget only, ADR-008/018) |
 | Queue | aging prevents starvation | unit with fake clock | PASS | queue::tests::aging_overcomes_priority_gap, select_respects_fifo_and_priority, select_tie_breaks_fifo |
 | Capacity | simultaneous schedulers cannot reserve one slot twice | concurrency | PASS | scheduler::tests::single_slot_race_no_double_reservation (4 racing submits, 1 slot) |
 | Capacity | every terminal path releases slot once | unit/integration | PASS | scheduler::tests::exactly_once_release_on_duplicate_complete (duplicate + error completes are no-ops) |
@@ -57,5 +59,5 @@
 | Proxy | client disconnect cancels upstream | integration | PASS (client-level) | chat_cancel_during_request (CancellationToken aborts in-flight upstream call); end-to-end HTTP disconnect in Phase 6 |
 | Proxy | no retry after first downstream stream bytes | integration | NOT TESTED | |
 | Dashboard | counts equal scheduler snapshot | integration/UI | NOT TESTED | |
-| Security | prompt/auth/session data redacted from logs/UI | tests/review | NOT TESTED | |
+| Security | prompt/auth/session data redacted from logs/UI | tests/review | PASS | Phase 9 audit of every info!/warn!/error!/debug! site (no prompt bodies, no tokens; sessions only via affinity::redacted_label keyed digest); ActivityEntry/config-dump carry metadata only; affinity::tests::keyed_labels_are_stable_and_redacted; ADR-018 |
 | Shutdown | stop accepting, drain, cancel, discard queued | integration | NOT TESTED | |

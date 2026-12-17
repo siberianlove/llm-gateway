@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `IN PROGRESS`
-- Current phase: `9 — Resilience, security, operational polish`
-- Last updated: `2026-12-17 22:05 +05`
+- Current phase: `10 — Full verification + handoff` (Phase 9 complete)
+- Last updated: `2026-12-17 22:40 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -34,21 +34,23 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 6: `src/api/{mod,errors,chat}.rs` — OpenAI API surface: `/v1/models` (profiles + aliases), `/v1/chat/completions` (validation, ADR-006 session extraction, ADR-007 strategy-A queued wait, SSE byte passthrough with `[DONE]` preserved, `RequestGuard`/`StreamGuard` exactly-once lifecycle, one connection-level retry onto a different backend via `QueuedRequest::avoid`, OpenAI error envelopes with `Retry-After`). Scheduler: independent queue-wait timeout enforcement (`Queue::expire_wait_timeout`). `main.rs` fully wired (monitor + scheduler + API + graceful drain). 10 new tests; total 96 passed. Real-server smoke: queuing holds, client-disconnect cancels queued request, SIGTERM drains cleanly.
   - Phase 7: `src/api/{admin,metrics}.rs` — admin API + observability: `GET /admin/status` (read-only ADR-014 snapshot), `GET /admin/config` (allowlisted sanitized dump, never renders the token), Prometheus `GET /metrics` (gauges: active/queued/uptime + per-backend active/capacity/rank/health), bearer-auth middleware on the admin subtree (ADR-017: YAML token or `admin.token_env` env var, constant-time compare; loopback-only when no token). `admin.token_env` + pure `resolve_admin_token` in config. 6 new tests; total 102 passed.
   - Phase 8: `src/api/ui.rs` + embedded `src/api/ui/index.html` — `/ui` dashboard (include_str!, no external runtime): Overview/Nodes/Queue/Activity/Profiles views, 2s polling, token prompt, all-nodes-unavailable banner, zero-data states. Shell public (no secrets), data endpoints bearer-protected. 2 new tests; total 104 passed; live browser-verified.
+  - Phase 9: request-body limit enforced (`DefaultBodyLimit` + `body_limit_envelope` middleware → 413 + OpenAI `request_too_large` envelope; `PayloadTooLarge` not retryable), timeout matrix proven (queue-wait budget independent of total deadline), log-redaction audit clean (no prompts/tokens/raw sessions; sessions only via keyed-digest label), CORS decided none-by-default (same-origin surface), `README.md` operational docs, ADR-018. Admin-auth live verification closed: correct-token → 200 / no+wrong → 401 over real HTTP (Session 7's "401 with correct token" confirmed a tooling redaction artifact, not a gateway bug). 2 new tests; total 106 passed.
 - Verification run:
-  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 104 passed, 0 failed — all OK; see WORK_LOG Session 7.
+  - `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 106 passed, 0 failed — all OK; see WORK_LOG Session 8.
 - Known gaps / blockers:
   - No reachable llama.cpp node right now (skill example IPs unresponsive, no local llama-server). Real-node smoke deferred to Phase 10 manual checklist; automated tests use mock upstreams.
   - reqwest 0.13 streaming verified at client level only; SSE edge cases (split frames, backpressure) land in Phase 6.
+  - Temporary `#![allow(dead_code)]` in `main.rs` and `unused_dependencies = "allow"` lint are placeholders to remove in Phase 10.
 
 ## Exact resume instructions
 
 1. Read `docs/development/IMPLEMENTATION_PLAN.md` (phase table) and latest `WORK_LOG.md` entry.
 2. Inspect `git status` and current diff.
-3. Continue with Phase 9: resilience/security polish — verify timeout matrix (queue wait vs total request), rate protection review, logging redaction audit (no prompts/tokens/raw sessions), CORS policy decision (default: none — same-origin UI + API clients), operational docs (README with run instructions). Then Phase 10: full verification + handoff.
+3. Continue with Phase 10: full verification + handoff — real `llama-server` smoke (health/slots/metrics + live chat completion if a node is reachable), remove the temporary `#![allow(dead_code)]` / `unused_dependencies = "allow"` allowances, final docs sweep (PROJECT_STATE → DONE, ACCEPTANCE sign-off), tag + handoff summary.
 
 ## Next action
 
-`Phase 9: resilience, security, operational polish (timeout matrix, redaction audit, CORS decision, README).`
+`Phase 10: full verification + handoff (real-node smoke, remove temp allowances, final docs, tag).`
 
 ## Risks / assumptions to verify
 

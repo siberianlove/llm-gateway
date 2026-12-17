@@ -752,6 +752,44 @@ mod tests {
         token.cancel();
     }
 
+    /// Config variant with a small request-body limit (Phase 9 body-limit test).
+    fn config_with_body_limit(
+        backends: Vec<BackendConfig>,
+        profiles: Vec<ProfileConfig>,
+        limit: u64,
+    ) -> GatewayConfig {
+        let mut cfg = config_with(backends, profiles);
+        cfg.server.request_body_limit_bytes = limit;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn chat_oversized_body_returns_413_with_envelope() {
+        let up = spawn_mock(echo_app()).await;
+        let cfg = config_with_body_limit(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 1)],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+            256, // tiny limit so the test body clearly overflows
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        // Body well over the 256-byte limit.
+        let big = "x".repeat(1024);
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .body(
+                json!({"model": "p1", "messages": [{"role": "user", "content": big}]}).to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "request_too_large");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        token.cancel();
+    }
+
     #[tokio::test]
     async fn chat_non_stream_success_passthrough() {
         let up = spawn_mock(echo_app()).await;
