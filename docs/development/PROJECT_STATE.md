@@ -54,7 +54,26 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Risks / assumptions to verify
 
-- Exact deployed llama.cpp version and `/health`, `/slots`, `/metrics` behavior — verify on real node before handoff (Phase 10 checklist).
+- Exact deployed llama.cpp version and `/health`, `/slots`, `/metrics` behavior — verify on real node before handoff (Phase 10 checklist below).
 - Whether Hermes/OpenCode send a stable session/chat identifier; do not assume they do (assume NOT; affinity is opt-in via headers/metadata).
 - Strategy-A queued-stream behavior with real clients (idle timeouts) — validate at Phase 6/10.
 - Backend max parallel capacity and slot reporting vary by deployment; default `max_parallel` conservatively.
+
+## Phase 10 manual checklist — real-node smoke (run before tagging)
+
+Blocked in the build environment (no reachable llama.cpp node; verified 2026-12-17:
+localhost + skill example IPs all unreachable, no local `llama-server`). Run these
+against a real `llama-server` deployment, then tag:
+
+1. **Config** — point `backends[].endpoint` at the real node(s); `llm-gateway --check-config -c <cfg>` passes.
+2. **Health** — node flips to `healthy` after probes; dashboard `/ui` shows it online; killing the node moves it to `unavailable` after `failure_threshold`.
+3. **Optional endpoints** — `/slots` and `/metrics` captured when present; their absence never marks the node offline.
+4. **Live completion (non-stream)** — `POST /v1/chat/completions` with `"stream": false` returns a real completion; `model` rewritten to `backend_model` upstream (ADR-010).
+5. **Live completion (stream)** — `"stream": true` returns SSE frames ending in `data: [DONE]`, forwarded without buffering; client disconnect cancels the upstream call and frees the slot.
+6. **Queueing** — with all nodes busy/down, a request waits in the bounded queue and dispatches on recovery; queue-full returns 429 + `Retry-After`.
+7. **Observability** — `/metrics` (Prometheus) reflects live active/queued + per-backend series; `/admin/status` snapshot matches the scheduler under load.
+8. **Graceful shutdown** — SIGTERM drains in-flight requests within `shutdown_grace` and discards the queued backlog.
+
+When this checklist passes, flip PROJECT_STATE Overall → `COMPLETE`, sign off
+`ACCEPTANCE.md` (A-17 "no retry after committed bytes" is the one criterion still
+marked NOT TESTED — confirm it during the live stream test), and tag.
