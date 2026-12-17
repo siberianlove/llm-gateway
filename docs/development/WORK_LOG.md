@@ -362,4 +362,20 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 **Known gap:** binaries are unsigned — no macOS notarization / Windows
 codesigning (out of scope; users verify via SHA256).
 
-**Next action:** confirm the `v0.1.0` release builds all six artifacts green.
+**Outcome (Session 11, completed):**
+- First tag-push failed at the release-creation step only: `gh release create`
+  errored "not a git repository" (the release job had no checkout). Fixed by
+  adding `actions/checkout@v5` to the release job (commit `c40db5e`).
+- Two follow-up attempts were lost to GitHub-hosted macOS-runner queue
+  congestion: `build (macos-aarch64)` sat queued and GitHub auto-cancelled it
+  (~15 min) before it ever ran; the other five platforms were green each time.
+  Re-running just the failed jobs (`gh run rerun --failed`) eventually got a
+  macOS arm64 runner.
+- Final run **50135511062** (attempt 3): all six builds + release job green.
+  Release `v0.1.0` is published (not a draft) with 7 assets: six platform
+  archives + `SHA256SUMS.txt`.
+- Verified locally: downloaded `llm-gateway-macos-aarch64.tar.gz`, `shasum -a
+  256 -c` → OK, extracted binary runs (`llm-gateway 0.1.0`, `--help` works).
+
+**Next action:** none — release pipeline done. Future `v*` tags build and
+publish automatically.
