@@ -1,0 +1,86 @@
+# Sample configuration for llm-gateway.
+# Copy to gateway.yaml and adjust endpoints/ranks to your fleet.
+#
+# quality_rank: smaller number = more preferred. This ranking is USER-DEFINED;
+# the gateway never infers a universal quantization quality order.
+
+server:
+  bind: "127.0.0.1:8080"        # keep loopback unless you set an admin token
+  request_body_limit_bytes: 33554432   # 32 MiB
+  shutdown_grace_secs: 30
+
+admin:
+  # Bearer token protecting /admin/*, /ui and /metrics.
+  # Required if `bind` is not loopback, unless insecure_admin_exposure: true.
+  token: null
+
+# Optional custom header name carrying a session/chat id (highest precedence).
+session_header: null
+
+defaults:
+  max_queued: 64
+  queue_wait_timeout_secs: 300
+  total_request_timeout_secs: 1800
+  max_per_session_pending: 8
+
+backends:
+  - id: pc1
+    endpoint: "http://192.168.1.10:8080"
+    model_family: "qwen4-35b-a3b"
+    backend_model: "qwen4-35b-a3b-Q8_0"   # value sent upstream as `model`
+    quantization: "Q8_0"
+    quality_rank: 0                        # best quantization
+    max_parallel: 1
+    enabled: true
+    health:
+      path: "/health"
+      probe_interval_secs: 10
+      probe_timeout_secs: 5
+      failure_threshold: 3
+      recovery_threshold: 1
+    # Optional observations (absence never marks a node offline):
+    slots_path: "/slots"
+    metrics_path: "/metrics"
+
+  - id: pc2
+    endpoint: "http://192.168.1.11:8080"
+    model_family: "qwen4-35b-a3b"
+    backend_model: "qwen4-35b-a3b-Q4_K_XL"
+    quantization: "Q4_K_XL"
+    quality_rank: 1
+    max_parallel: 2
+
+  - id: pc3
+    endpoint: "http://192.168.1.12:8080"
+    model_family: "qwen4-35b-a3b"
+    backend_model: "qwen4-35b-a3b-Q4_K_M"
+    quantization: "Q4_K_M"
+    quality_rank: 2
+    max_parallel: 2
+
+profiles:
+  - id: "qwen4-35b-a3b-quality"
+    display_name: "Qwen4 35B A3B (quality)"
+    strategy: quality
+    targets: [pc1, pc2, pc3]
+    max_rank: 1                 # quality floor: never use rank > 1 here
+    wait_for_better_model_ms: 60000
+    queue_priority: 0
+
+  - id: "qwen4-35b-a3b-balanced"
+    display_name: "Qwen4 35B A3B (balanced)"
+    strategy: balanced
+    targets: [pc1, pc2, pc3]
+    max_rank: 2
+    queue_priority: 0
+
+  - id: "qwen4-35b-a3b-throughput"
+    display_name: "Qwen4 35B A3B (throughput)"
+    strategy: throughput
+    targets: [pc1, pc2, pc3]
+    max_rank: 2
+    queue_priority: 0
+
+# Optional unsuffixed alias -> default profile.
+aliases:
+  qwen4-35b-a3b: "qwen4-35b-a3b-balanced"

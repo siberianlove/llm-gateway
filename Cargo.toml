@@ -2,5 +2,28 @@
 name = "llm-gateway"
 version = "0.1.0"
 edition = "2024"
+description = "OpenAI-compatible gateway in front of multiple llama.cpp nodes"
+license = "MIT"
 
 [dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+axum = { version = "0.8", features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "rustls-native-certs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tokio-util = "0.7"
+tower-http = { version = "0.7", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+bytes = "1"
+url = "2"
+
+[profile.release]
+lto = "thin"
+
+# reqwest/tower-http are wired in Phases 3-9 (backend client, middleware).
+[lints.cargo]
+unused_dependencies = "allow"

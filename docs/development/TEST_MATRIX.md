@@ -2,8 +2,15 @@
 
 | Area | Scenario | Test type | Status | Test name / evidence |
 |---|---|---|---|---|
-| Config | duplicate node/profile IDs rejected | unit | NOT TESTED | |
-| Config | invalid URL, zero capacity, unknown profile target rejected | unit | NOT TESTED | |
+| Config | duplicate node/profile IDs rejected | unit | PASS | config::tests::duplicate_backend_id_rejected, duplicate_profile_id_rejected |
+| Config | invalid URL, zero capacity, unknown profile target rejected | unit | PASS | invalid_endpoint_rejected, zero_capacity_rejected, unknown_profile_target_rejected |
+| Config | alias resolution + collision + unknown target | unit | PASS | alias_resolution, alias_to_unknown_profile_rejected, alias_collision_with_profile_id_rejected |
+| Config | non-loopback bind requires token or insecure flag | unit | PASS | non_loopback_bind_requires_token_or_flag, loopback_bind_needs_no_token |
+| Config | defaults applied when sections omitted | unit | PASS | minimal_valid_config |
+| Config | quality_rank required, strategy enum, deny_unknown_fields | unit | PASS | quality_rank_required_at_parse, bad_strategy_rejected, unknown_fields_rejected |
+| Config | queue/session limits >= 1, session header charset | unit | PASS | zero_queue_limits_rejected, bad_session_header_rejected |
+| Config | sample examples/gateway.yaml validates | unit | PASS | example_sample_config_validates |
+| CLI | --version / --check-config / server smoke / SIGTERM drain | manual | PASS | see WORK_LOG 2026-12-17 session 1 |
 | Models API | profiles and alias listed; unroutable IDs omitted | integration | NOT TESTED | |
 | Routing | best-ranked free backend selected for quality | unit | NOT TESTED | |
 | Routing | busy preferred backend spills to available acceptable backend | unit | NOT TESTED | |

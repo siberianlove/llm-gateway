@@ -1,0 +1,961 @@
+//! YAML configuration schema, validation, and resolved runtime config.
+//!
+//! Raw types are parsed leniently (serde defaults), then `validate()` produces
+//! the runtime `GatewayConfig` with all defaults resolved and cross-references
+//! checked. All validation errors are collected and reported together.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use url::Url;
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_MAX_QUEUED: usize = 64;
+pub const DEFAULT_QUEUE_WAIT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_TOTAL_REQUEST_TIMEOUT_SECS: u64 = 1800;
+pub const DEFAULT_MAX_PER_SESSION_PENDING: usize = 8;
+pub const DEFAULT_BODY_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
+pub const DEFAULT_WAIT_FOR_BETTER_MODEL_MS: u64 = 60_000;
+pub const DEFAULT_PROBE_INTERVAL_SECS: u64 = 10;
+pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 5;
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
+pub const DEFAULT_RECOVERY_THRESHOLD: u32 = 1;
+pub const DEFAULT_MAX_PARALLEL: u32 = 1;
+
+pub type BackendId = String;
+pub type ProfileId = String;
+
+/// Routing strategy of a profile. Semantics frozen in ADR (see DECISIONS.md
+/// and IMPLEMENTATION_PLAN.md phase 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    Quality,
+    Balanced,
+    Throughput,
+}
+
+impl fmt::Display for Strategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Strategy::Quality => "quality",
+            Strategy::Balanced => "balanced",
+            Strategy::Throughput => "throughput",
+        };
+        f.write_str(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw (serde) types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawServer {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_body_limit")]
+    pub request_body_limit_bytes: u64,
+    #[serde(default = "default_shutdown_grace")]
+    pub shutdown_grace_secs: u64,
+}
+
+// Manual Default mirroring the serde field defaults (derive(Default) would
+// produce empty/zero values for omitted sections).
+impl Default for RawServer {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            request_body_limit_bytes: default_body_limit(),
+            shutdown_grace_secs: default_shutdown_grace(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RawAdmin {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub insecure_admin_exposure: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawDefaults {
+    #[serde(default = "default_max_queued")]
+    pub max_queued: usize,
+    #[serde(default = "default_queue_timeout")]
+    pub queue_wait_timeout_secs: u64,
+    #[serde(default = "default_total_timeout")]
+    pub total_request_timeout_secs: u64,
+    #[serde(default = "default_per_session_pending")]
+    pub max_per_session_pending: usize,
+}
+
+impl Default for RawDefaults {
+    fn default() -> Self {
+        Self {
+            max_queued: default_max_queued(),
+            queue_wait_timeout_secs: default_queue_timeout(),
+            total_request_timeout_secs: default_total_timeout(),
+            max_per_session_pending: default_per_session_pending(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawHealth {
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    #[serde(default = "default_probe_interval")]
+    pub probe_interval_secs: u64,
+    #[serde(default = "default_probe_timeout")]
+    pub probe_timeout_secs: u64,
+    #[serde(default = "default_failure_threshold")]
+    pub failure_threshold: u32,
+    #[serde(default = "default_recovery_threshold")]
+    pub recovery_threshold: u32,
+}
+
+impl Default for RawHealth {
+    fn default() -> Self {
+        Self {
+            path: default_health_path(),
+            probe_interval_secs: default_probe_interval(),
+            probe_timeout_secs: default_probe_timeout(),
+            failure_threshold: default_failure_threshold(),
+            recovery_threshold: default_recovery_threshold(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawBackend {
+    pub id: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub model_family: Option<String>,
+    /// Value sent upstream as the `model` field. Defaults to model_family.
+    #[serde(default)]
+    pub backend_model: Option<String>,
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// User-defined quality rank; smaller = more preferred. Required: the
+    /// ranking must be explicit, never inferred (skill requirement 3).
+    pub quality_rank: u32,
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub health: RawHealth,
+    #[serde(default = "default_slots_path")]
+    pub slots_path: Option<String>,
+    #[serde(default = "default_metrics_path")]
+    pub metrics_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawProfile {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub strategy: Strategy,
+    pub targets: Vec<String>,
+    /// Quality floor: deployments with quality_rank greater than this are
+    /// never selected by this profile. None = no floor.
+    #[serde(default)]
+    pub max_rank: Option<u32>,
+    #[serde(default = "default_wait_better")]
+    pub wait_for_better_model_ms: u64,
+    /// Bounded queue priority tie-breaker; aging prevents starvation.
+    #[serde(default)]
+    pub queue_priority: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawConfig {
+    #[serde(default)]
+    pub server: RawServer,
+    #[serde(default)]
+    pub admin: RawAdmin,
+    #[serde(default)]
+    pub defaults: RawDefaults,
+    /// Optional custom header name carrying the session/chat id (ADR-006).
+    #[serde(default)]
+    pub session_header: Option<String>,
+    #[serde(default)]
+    pub backends: Vec<RawBackend>,
+    #[serde(default)]
+    pub profiles: Vec<RawProfile>,
+    /// Optional alias -> profile id mapping (e.g. unsuffixed default model).
+    #[serde(default)]
+    pub aliases: HashMap<String, String>,
+}
+
+fn default_bind() -> String {
+    DEFAULT_BIND.to_string()
+}
+fn default_body_limit() -> u64 {
+    DEFAULT_BODY_LIMIT_BYTES
+}
+fn default_shutdown_grace() -> u64 {
+    DEFAULT_SHUTDOWN_GRACE_SECS
+}
+fn default_max_queued() -> usize {
+    DEFAULT_MAX_QUEUED
+}
+fn default_queue_timeout() -> u64 {
+    DEFAULT_QUEUE_WAIT_TIMEOUT_SECS
+}
+fn default_total_timeout() -> u64 {
+    DEFAULT_TOTAL_REQUEST_TIMEOUT_SECS
+}
+fn default_per_session_pending() -> usize {
+    DEFAULT_MAX_PER_SESSION_PENDING
+}
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+fn default_probe_interval() -> u64 {
+    DEFAULT_PROBE_INTERVAL_SECS
+}
+fn default_probe_timeout() -> u64 {
+    DEFAULT_PROBE_TIMEOUT_SECS
+}
+fn default_failure_threshold() -> u32 {
+    DEFAULT_FAILURE_THRESHOLD
+}
+fn default_recovery_threshold() -> u32 {
+    DEFAULT_RECOVERY_THRESHOLD
+}
+fn default_max_parallel() -> u32 {
+    DEFAULT_MAX_PARALLEL
+}
+fn default_true() -> bool {
+    true
+}
+fn default_slots_path() -> Option<String> {
+    Some("/slots".to_string())
+}
+fn default_metrics_path() -> Option<String> {
+    Some("/metrics".to_string())
+}
+fn default_wait_better() -> u64 {
+    DEFAULT_WAIT_FOR_BETTER_MODEL_MS
+}
+
+// ---------------------------------------------------------------------------
+// Validated runtime types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct HealthConfig {
+    pub path: String,
+    pub probe_interval: Duration,
+    pub probe_timeout: Duration,
+    pub failure_threshold: u32,
+    pub recovery_threshold: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendConfig {
+    pub id: BackendId,
+    pub endpoint: Url,
+    pub model_family: Option<String>,
+    pub backend_model: String,
+    pub quantization: Option<String>,
+    pub quality_rank: u32,
+    pub max_parallel: u32,
+    pub enabled: bool,
+    pub health: HealthConfig,
+    pub slots_path: Option<String>,
+    pub metrics_path: Option<String>,
+}
+
+impl BackendConfig {
+    pub fn base_url(&self) -> String {
+        let mut s = self.endpoint.as_str().to_string();
+        while s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileConfig {
+    pub id: ProfileId,
+    pub display_name: String,
+    pub strategy: Strategy,
+    pub targets: Vec<BackendId>,
+    pub max_rank: Option<u32>,
+    pub wait_for_better_model_ms: u64,
+    pub queue_priority: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind: SocketAddr,
+    pub request_body_limit_bytes: u64,
+    pub shutdown_grace: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminConfig {
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DefaultsConfig {
+    pub max_queued: usize,
+    pub queue_wait_timeout: Duration,
+    pub total_request_timeout: Duration,
+    pub max_per_session_pending: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub server: ServerConfig,
+    pub admin: AdminConfig,
+    pub defaults: DefaultsConfig,
+    pub session_header: Option<String>,
+    pub backends: Vec<BackendConfig>,
+    pub profiles: Vec<ProfileConfig>,
+    pub aliases: HashMap<String, ProfileId>,
+}
+
+impl GatewayConfig {
+    /// Resolve a client-supplied model id (profile id or alias) to a profile.
+    pub fn resolve_profile(&self, model: &str) -> Option<&ProfileConfig> {
+        if let Some(p) = self.profiles.iter().find(|p| p.id == model) {
+            return Some(p);
+        }
+        let target = self.aliases.get(model)?;
+        self.profiles.iter().find(|p| &p.id == target)
+    }
+
+    pub fn backend(&self, id: &str) -> Option<&BackendConfig> {
+        self.backends.iter().find(|b| b.id == id)
+    }
+
+    /// Profile ids that are actually routable: at least one enabled target.
+    pub fn routable_profiles(&self) -> Vec<&ProfileConfig> {
+        self.profiles
+            .iter()
+            .filter(|p| {
+                p.targets
+                    .iter()
+                    .any(|t| self.backend(t).map(|b| b.enabled).unwrap_or(false))
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading and validation
+// ---------------------------------------------------------------------------
+
+impl RawConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {}: {}", path.display(), e))?;
+        serde_yaml_ng::from_str(&text)
+            .map_err(|e| format!("invalid YAML in {}: {}", path.display(), e))
+    }
+
+    pub fn validate(self) -> Result<GatewayConfig, Vec<String>> {
+        let mut errors: Vec<String> = Vec::new();
+
+        if self.backends.is_empty() {
+            errors.push("backends: at least one backend deployment is required".into());
+        }
+
+        // --- backends ---
+        let mut backend_ids: Vec<&str> = Vec::new();
+        let mut backends = Vec::new();
+        for (i, rb) in self.backends.iter().enumerate() {
+            let ctx = format!("backends[{i}] ({})", rb.id);
+            if rb.id.trim().is_empty() {
+                errors.push(format!("{ctx}: id must not be empty"));
+                continue;
+            }
+            if backend_ids.contains(&rb.id.as_str()) {
+                errors.push(format!("{ctx}: duplicate backend id '{}'", rb.id));
+                continue;
+            }
+            backend_ids.push(&rb.id);
+
+            let endpoint = match parse_endpoint(&rb.endpoint) {
+                Ok(u) => u,
+                Err(e) => {
+                    errors.push(format!(
+                        "{ctx}: invalid endpoint '{eb}': {e}",
+                        eb = rb.endpoint
+                    ));
+                    continue;
+                }
+            };
+            if rb.max_parallel < 1 {
+                errors.push(format!("{ctx}: max_parallel must be >= 1"));
+            }
+            if rb.health.probe_interval_secs < 1 {
+                errors.push(format!("{ctx}: health.probe_interval_secs must be >= 1"));
+            }
+            if rb.health.probe_timeout_secs < 1 {
+                errors.push(format!("{ctx}: health.probe_timeout_secs must be >= 1"));
+            }
+            if rb.health.failure_threshold < 1 {
+                errors.push(format!("{ctx}: health.failure_threshold must be >= 1"));
+            }
+            if rb.health.recovery_threshold < 1 {
+                errors.push(format!("{ctx}: health.recovery_threshold must be >= 1"));
+            }
+            if rb.health.path.trim().is_empty() || !rb.health.path.starts_with('/') {
+                errors.push(format!("{ctx}: health.path must be an absolute path"));
+            }
+            for (name, p) in [
+                ("slots_path", rb.slots_path.as_deref()),
+                ("metrics_path", rb.metrics_path.as_deref()),
+            ] {
+                if p.is_some_and(|p| !p.starts_with('/')) {
+                    errors.push(format!("{ctx}: {name} must be an absolute path"));
+                }
+            }
+
+            let backend_model = rb
+                .backend_model
+                .clone()
+                .or_else(|| rb.model_family.clone())
+                .unwrap_or_else(|| rb.id.clone());
+
+            backends.push(BackendConfig {
+                id: rb.id.clone(),
+                endpoint,
+                model_family: rb.model_family.clone(),
+                backend_model,
+                quantization: rb.quantization.clone(),
+                quality_rank: rb.quality_rank,
+                max_parallel: rb.max_parallel.max(1),
+                enabled: rb.enabled,
+                health: HealthConfig {
+                    path: rb.health.path.clone(),
+                    probe_interval: Duration::from_secs(rb.health.probe_interval_secs.max(1)),
+                    probe_timeout: Duration::from_secs(rb.health.probe_timeout_secs.max(1)),
+                    failure_threshold: rb.health.failure_threshold.max(1),
+                    recovery_threshold: rb.health.recovery_threshold.max(1),
+                },
+                slots_path: rb.slots_path.clone(),
+                metrics_path: rb.metrics_path.clone(),
+            });
+        }
+
+        // --- profiles ---
+        let mut profile_ids: Vec<&str> = Vec::new();
+        let mut profiles = Vec::new();
+        for (i, rp) in self.profiles.iter().enumerate() {
+            let ctx = format!("profiles[{i}] ({})", rp.id);
+            if rp.id.trim().is_empty() {
+                errors.push(format!("{ctx}: id must not be empty"));
+                continue;
+            }
+            if profile_ids.contains(&rp.id.as_str()) {
+                errors.push(format!("{ctx}: duplicate profile id '{}'", rp.id));
+                continue;
+            }
+            profile_ids.push(&rp.id);
+
+            if rp.targets.is_empty() {
+                errors.push(format!("{ctx}: targets must not be empty"));
+                continue;
+            }
+            for t in &rp.targets {
+                if !backend_ids.contains(&t.as_str()) {
+                    errors.push(format!("{ctx}: target backend '{t}' is not configured"));
+                }
+            }
+            let dup: Vec<&String> = rp
+                .targets
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if dup.len() < rp.targets.len() {
+                // BTreeSet dedups; compare sizes to detect duplicates
+                let mut seen = std::collections::HashSet::new();
+                for t in &rp.targets {
+                    if !seen.insert(t.clone()) {
+                        errors.push(format!("{ctx}: duplicate target backend '{t}'"));
+                    }
+                }
+            }
+
+            profiles.push(ProfileConfig {
+                id: rp.id.clone(),
+                display_name: rp.display_name.clone().unwrap_or_else(|| rp.id.clone()),
+                strategy: rp.strategy,
+                targets: rp.targets.clone(),
+                max_rank: rp.max_rank,
+                wait_for_better_model_ms: rp.wait_for_better_model_ms,
+                queue_priority: rp.queue_priority,
+            });
+        }
+
+        // --- aliases ---
+        for (alias, target) in &self.aliases {
+            if alias.trim().is_empty() {
+                errors.push("aliases: alias name must not be empty".into());
+                continue;
+            }
+            if profile_ids.contains(&alias.as_str()) {
+                errors.push(format!("aliases: '{alias}' collides with a profile id"));
+            }
+            if !profile_ids.contains(&target.as_str()) {
+                errors.push(format!(
+                    "aliases: '{alias}' points to unknown profile '{target}'"
+                ));
+            }
+        }
+
+        // --- defaults ---
+        if self.defaults.max_queued < 1 {
+            errors.push("defaults.max_queued must be >= 1".into());
+        }
+        if self.defaults.queue_wait_timeout_secs < 1 {
+            errors.push("defaults.queue_wait_timeout_secs must be >= 1".into());
+        }
+        if self.defaults.total_request_timeout_secs < 1 {
+            errors.push("defaults.total_request_timeout_secs must be >= 1".into());
+        }
+        if self.defaults.max_per_session_pending < 1 {
+            errors.push("defaults.max_per_session_pending must be >= 1".into());
+        }
+
+        // --- session header ---
+        if self.session_header.as_deref().is_some_and(|h| {
+            h.trim().is_empty() || h.chars().any(|c| c.is_whitespace() || c == ':')
+        }) {
+            errors.push("session_header: must be a non-empty header name".into());
+        }
+
+        // --- server ---
+        let bind = match parse_bind(&self.server.bind) {
+            Ok(a) => a,
+            Err(e) => {
+                errors.push(format!("server.bind '{}': {e}", self.server.bind));
+                SocketAddr::from(([127, 0, 0, 1], 0))
+            }
+        };
+        if self.server.request_body_limit_bytes < 1024 {
+            errors.push("server.request_body_limit_bytes must be >= 1024".into());
+        }
+        let admin_token = self
+            .admin
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        if !bind.ip().is_loopback() && admin_token.is_none() && !self.admin.insecure_admin_exposure
+        {
+            errors.push(format!(
+                "server.bind '{}' is not loopback: set admin.token or \
+                 admin.insecure_admin_exposure: true (ADR-011)",
+                self.server.bind
+            ));
+        }
+
+        if errors.is_empty() {
+            Ok(GatewayConfig {
+                server: ServerConfig {
+                    bind,
+                    request_body_limit_bytes: self.server.request_body_limit_bytes,
+                    shutdown_grace: Duration::from_secs(self.server.shutdown_grace_secs),
+                },
+                admin: AdminConfig { token: admin_token },
+                defaults: DefaultsConfig {
+                    max_queued: self.defaults.max_queued,
+                    queue_wait_timeout: Duration::from_secs(self.defaults.queue_wait_timeout_secs),
+                    total_request_timeout: Duration::from_secs(
+                        self.defaults.total_request_timeout_secs,
+                    ),
+                    max_per_session_pending: self.defaults.max_per_session_pending,
+                },
+                session_header: self.session_header.filter(|h| !h.trim().is_empty()),
+                backends,
+                profiles,
+                aliases: self.aliases.clone(),
+            })
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn parse_endpoint(s: &str) -> Result<Url, String> {
+    let url = Url::parse(s).map_err(|e| format!("not a valid URL ({e})"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("scheme '{other}' not supported, use http or https")),
+    }
+    if url.host_str().is_none() {
+        return Err("missing host".into());
+    }
+    if !url.path().is_empty() && url.path() != "/" {
+        return Err("endpoint must not contain a path".into());
+    }
+    Ok(url)
+}
+
+fn parse_bind(s: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let (host, port_str) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("expected 'host:port', got '{s}'"))?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port '{port_str}'"))?;
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if host.is_empty() {
+        return Err(format!("missing host in '{s}'"));
+    }
+    (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve '{host}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("cannot resolve '{host}'"))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_yaml() -> &'static str {
+        r#"
+backends:
+  - id: n1
+    endpoint: "http://127.0.0.1:9001"
+    quality_rank: 0
+profiles:
+  - id: p1
+    strategy: quality
+    targets: [n1]
+"#
+    }
+
+    fn parse(y: &str) -> Result<GatewayConfig, Vec<String>> {
+        let raw: RawConfig = serde_yaml_ng::from_str(y).map_err(|e| vec![e.to_string()])?;
+        raw.validate()
+    }
+
+    #[test]
+    fn minimal_valid_config() {
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert_eq!(cfg.backends.len(), 1);
+        assert_eq!(cfg.profiles.len(), 1);
+        // defaults applied
+        assert_eq!(cfg.defaults.max_queued, DEFAULT_MAX_QUEUED);
+        assert_eq!(
+            cfg.defaults.queue_wait_timeout,
+            Duration::from_secs(DEFAULT_QUEUE_WAIT_TIMEOUT_SECS)
+        );
+        assert_eq!(cfg.server.bind.ip().to_string(), "127.0.0.1");
+        assert_eq!(cfg.backends[0].backend_model, "n1"); // falls back to id
+        assert_eq!(cfg.backends[0].max_parallel, 1);
+        assert!(cfg.backends[0].enabled);
+    }
+
+    #[test]
+    fn duplicate_backend_id_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+  - {id: n1, endpoint: "http://127.0.0.1:9002", quality_rank: 1}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("duplicate backend id")));
+    }
+
+    #[test]
+    fn duplicate_profile_id_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+  - {id: p1, strategy: balanced, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("duplicate profile id")));
+    }
+
+    #[test]
+    fn unknown_profile_target_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1, ghost]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("'ghost'")));
+    }
+
+    #[test]
+    fn empty_targets_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: []}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("targets must not be empty")));
+    }
+
+    #[test]
+    fn invalid_endpoint_rejected() {
+        for ep in ["not a url", "ftp://1.2.3.4", "http://"] {
+            let y = format!(
+                r#"
+backends:
+  - {{id: n1, endpoint: "{ep}", quality_rank: 0}}
+profiles:
+  - {{id: p1, strategy: quality, targets: [n1]}}
+"#
+            );
+            let errs = parse(&y).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("invalid endpoint")),
+                "endpoint '{ep}' should be rejected, got: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_capacity_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, max_parallel: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("max_parallel")));
+    }
+
+    #[test]
+    fn quality_rank_required_at_parse() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001"}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let res: Result<RawConfig, _> = serde_yaml_ng::from_str(y);
+        assert!(res.is_err(), "missing quality_rank must fail parsing");
+    }
+
+    #[test]
+    fn unknown_fields_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, typo_field: 1}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let res: Result<RawConfig, _> = serde_yaml_ng::from_str(y);
+        assert!(res.is_err(), "unknown field must fail parsing");
+    }
+
+    #[test]
+    fn alias_to_unknown_profile_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+aliases:
+  m: nope
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("unknown profile")));
+    }
+
+    #[test]
+    fn alias_collision_with_profile_id_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+aliases:
+  p1: p1
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("collides")));
+    }
+
+    #[test]
+    fn alias_resolution() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - id: qwen-balanced
+    strategy: balanced
+    targets: [n1]
+aliases:
+  qwen: qwen-balanced
+"#;
+        let cfg = parse(y).unwrap();
+        assert!(cfg.resolve_profile("qwen-balanced").is_some());
+        assert!(cfg.resolve_profile("qwen").is_some());
+        assert!(cfg.resolve_profile("missing").is_none());
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_token_or_flag() {
+        let base = r#"
+server:
+  bind: "192.168.1.1:8080"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(base).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("not loopback")));
+
+        let with_token = format!("{base}\nadmin:\n  token: secret123\n");
+        assert!(parse(&with_token).is_ok());
+
+        let with_flag = format!("{base}\nadmin:\n  insecure_admin_exposure: true\n");
+        assert!(parse(&with_flag).is_ok());
+    }
+
+    #[test]
+    fn loopback_bind_needs_no_token() {
+        let y = r#"
+server:
+  bind: "127.0.0.1:8080"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        assert!(parse(y).is_ok());
+    }
+
+    #[test]
+    fn zero_queue_limits_rejected() {
+        let y = r#"
+defaults:
+  max_queued: 0
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("max_queued")));
+    }
+
+    #[test]
+    fn bad_strategy_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: fancy, targets: [n1]}
+"#;
+        let res: Result<RawConfig, _> = serde_yaml_ng::from_str(y);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn no_backends_rejected() {
+        let y = r#"
+profiles:
+  - {id: p1, strategy: quality, targets: []}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("at least one backend")));
+    }
+
+    #[test]
+    fn bad_session_header_rejected() {
+        let y = r#"
+session_header: "X Bad"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("session_header")));
+    }
+
+    #[test]
+    fn duplicate_targets_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1, n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("duplicate target")));
+    }
+
+    #[test]
+    fn endpoint_with_path_rejected() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001/api", quality_rank: 0}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("invalid endpoint")));
+    }
+
+    #[test]
+    fn example_sample_config_validates() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("gateway.yaml");
+        if !path.exists() {
+            eprintln!("sample config missing, skipping");
+            return;
+        }
+        let raw = RawConfig::load(&path).expect("sample config must parse");
+        let cfg = raw.validate().expect("sample config must validate");
+        assert_eq!(cfg.backends.len(), 3);
+        assert_eq!(cfg.profiles.len(), 3);
+        assert!(cfg.resolve_profile("qwen4-35b-a3b").is_some());
+    }
+}
