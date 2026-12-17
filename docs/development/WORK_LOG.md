@@ -340,3 +340,26 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - `cargo test` → **113 passed, 0 failed**; clippy/fmt clean. ACCEPTANCE A-17 → PASS (all A-01..A-25 PASS); TEST_MATRIX "no retry after first downstream stream bytes" → PASS.
 
 **Next action:** handoff — confirm CI green on origin/main; optional release tag.
+
+## Session 11 — release pipeline (tagged binaries)
+
+**Goal:** ship prebuilt binaries as GitHub Releases, not just a bare tag.
+
+**Changes**
+- `.github/workflows/release.yml` (new): on `push: tags ["v*"]`, builds the LTO
+  release binary (`--release --locked`) for all six platforms (linux x64/arm64,
+  macOS x64/arm64, Windows x64/arm64) on native runners, packages each into a
+  `.tar.gz` (unix) / `.zip` (Windows), uploads as artifacts, then a `release`
+  job aggregates them, writes `SHA256SUMS.txt`, and creates the GitHub Release
+  via `gh release create` with auto-generated notes.
+- `README.md`: new "Releases" section documenting the six artifacts and that
+  binaries are unsigned (verify against `SHA256SUMS.txt`).
+
+**Verification**
+- `release.yml` parses as valid YAML.
+- Re-tagging `v0.1.0` to trigger the workflow (the tag predates the workflow).
+
+**Known gap:** binaries are unsigned — no macOS notarization / Windows
+codesigning (out of scope; users verify via SHA256).
+
+**Next action:** confirm the `v0.1.0` release builds all six artifacts green.

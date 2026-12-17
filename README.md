@@ -204,6 +204,24 @@ suite on every push/PR across the supported platform matrix:
 
 Plus a `cargo build --release --locked` job (LTO release build) on Linux x64.
 
+## Releases
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: it builds the
+release binary (LTO, `--locked`) for all six platforms above and attaches
+the archives plus a `SHA256SUMS.txt` to a GitHub Release:
+
+| Artifact | Contents |
+| --- | --- |
+| `llm-gateway-linux-x86_64.tar.gz` | `llm-gateway` binary (Linux x64) |
+| `llm-gateway-linux-aarch64.tar.gz` | `llm-gateway` binary (Linux arm64) |
+| `llm-gateway-macos-x86_64.tar.gz` | `llm-gateway` binary (macOS Intel) |
+| `llm-gateway-macos-aarch64.tar.gz` | `llm-gateway` binary (macOS arm64) |
+| `llm-gateway-windows-x86_64.zip` | `llm-gateway.exe` (Windows x64) |
+| `llm-gateway-windows-aarch64.zip` | `llm-gateway.exe` (Windows arm64) |
+
+Releases: <https://github.com/siberianlove/llm-gateway/releases>. Binaries
+are unsigned (no notarization/codesigning); verify against `SHA256SUMS.txt`.
+
 ## Project status & checkpoints
 
 This project is developed against a checkpoint protocol. The authoritative,
