@@ -11,6 +11,7 @@ pub mod admin;
 pub mod chat;
 pub mod errors;
 pub mod metrics;
+pub mod ui;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +75,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/models", get(chat::list_models))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        // Dashboard shell: public static HTML (no state inside); all data
+        // comes from the bearer-protected /admin/* endpoints (ADR-017).
+        .route("/ui", get(ui::dashboard))
+        .route("/", get(ui::dashboard))
         .merge(admin)
         .with_state(state)
 }

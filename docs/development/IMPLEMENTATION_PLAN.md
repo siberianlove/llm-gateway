@@ -13,7 +13,7 @@ Skill: `rust-llm-gateway` v1.0.0 (`~/.hermes/skills/rust-llm-gateway`).
 | 5 | Profile policies and scheduler | DONE | 19 policy/scheduler tests: rank order, spill+wait budget, floor, affinity tie-break, balanced/throughput scoring (WORK_LOG S4) |
 | 6 | OpenAI models + chat completions, SSE, disconnect handling | DONE | 8 API integration tests + retry/disconnect/guards (WORK_LOG S5) |
 | 7 | Admin APIs, metrics, bounded activity | DONE | Snapshot consistency + privacy tests |
-| 8 | Embedded web UI | NOT STARTED | Active counts and total queue shown correctly |
+| 8 | Embedded web UI | DONE | Active counts and total queue shown correctly |
 | 9 | Resilience, security, shutdown, docs | NOT STARTED | Failure/security/shutdown checks |
 | 10 | Full verification and handoff | NOT STARTED | Acceptance matrix and runnable instructions |
 
@@ -99,6 +99,9 @@ Requirement → module mapping:
 ### Phase 8 — Embedded dashboard
 - Files: `src/ui.rs`, `ui/index.html` (single file, include_str!).
 - Exit: Overview/Nodes/Queue/Activity/Profiles views; counts match API; zero-data and stale states render; no runtime external deps.
+
+
+- **DONE (WORK_LOG Session 7):** `src/api/ui.rs` + embedded `ui/index.html` (include_str!); Overview/Nodes/Queue/Activity/Profiles views; 2s polling + token prompt; all-nodes-unavailable banner; zero-data states; live browser-verified. Polling chosen over SSE for MVP (skill-allowed).
 
 ### Phase 9 — Resilience, security, polish
 - Files: shutdown drain, admin auth middleware, timeout matrix, log redaction review, README.

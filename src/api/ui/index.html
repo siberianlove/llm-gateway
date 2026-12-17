@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rust LLM Gateway</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e;
+    --green: #3fb950; --red: #f85149; --yellow: #d29922; --blue: #58a6ff; --gray: #6e7681;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 16px; font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .dot.green { background: var(--green); } .dot.red { background: var(--red); }
+  .dot.yellow { background: var(--yellow); } .dot.gray { background: var(--gray); }
+  #meta { color: var(--muted); font-size: 12px; margin-left: auto; text-align: right; }
+  nav { display: flex; gap: 4px; padding: 8px 20px 0; border-bottom: 1px solid var(--border); background: var(--panel); }
+  nav button { background: none; border: none; color: var(--muted); padding: 8px 14px; cursor: pointer; font-size: 13px; border-bottom: 2px solid transparent; }
+  nav button.active { color: var(--text); border-bottom-color: var(--blue); }
+  nav button:hover { color: var(--text); }
+  main { padding: 20px; max-width: 1200px; margin: 0 auto; }
+  .view { display: none; } .view.active { display: block; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card .num { font-size: 26px; font-weight: 650; margin-top: 2px; }
+  .card .lbl { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+  .node { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .node .top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .node .name { font-weight: 600; }
+  .node .sub { color: var(--muted); font-size: 12px; }
+  .node .load { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
+  .bar { flex: 1; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--blue); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; border: 1px solid; }
+  .badge.healthy { color: var(--green); border-color: var(--green); }
+  .badge.unavailable { color: var(--red); border-color: var(--red); }
+  .badge.disabled { color: var(--yellow); border-color: var(--yellow); }
+  .badge.unknown { color: var(--muted); border-color: var(--gray); }
+  .badge.queued, .badge.assigned { color: var(--blue); border-color: var(--blue); }
+  .badge.completed { color: var(--green); border-color: var(--green); }
+  .badge.failed { color: var(--red); border-color: var(--red); }
+  .badge.cancelled, .badge.timed_out { color: var(--yellow); border-color: var(--yellow); }
+  h2 { font-size: 14px; margin: 18px 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .empty { color: var(--muted); padding: 24px; text-align: center; background: var(--panel); border: 1px dashed var(--border); border-radius: 8px; }
+  .banner { background: rgba(248, 81, 73, .12); border: 1px solid var(--red); color: var(--red); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-weight: 500; }
+  #login { position: fixed; inset: 0; background: rgba(1, 4, 9, .85); display: flex; align-items: center; justify-content: center; z-index: 10; }
+  #login .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 24px; width: 320px; }
+  #login h3 { margin-bottom: 12px; font-size: 15px; }
+  #login input { width: 100%; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); margin-bottom: 10px; }
+  #login button { width: 100%; padding: 8px; background: #238636; border: none; border-radius: 6px; color: #fff; font-weight: 600; cursor: pointer; }
+  #login .err { color: var(--red); font-size: 12px; margin-bottom: 8px; display: none; }
+  footer { color: var(--muted); font-size: 11px; padding: 16px 20px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <span id="health-dot" class="dot gray"></span>
+  <h1>Rust LLM Gateway</h1>
+  <div id="meta">loading&hellip;</div>
+</header>
+<nav>
+  <button data-view="overview" class="active">Overview</button>
+  <button data-view="nodes">Nodes</button>
+  <button data-view="queue">Queue</button>
+  <button data-view="activity">Activity</button>
+  <button data-view="profiles">Profiles</button>
+</nav>
+<main>
+  <div id="banner" class="banner" style="display:none"></div>
+
+  <section id="view-overview" class="view active">
+    <div class="cards">
+      <div class="card"><div class="lbl">Active</div><div class="num" id="c-active">&ndash;</div></div>
+      <div class="card"><div class="lbl">Queued</div><div class="num" id="c-queued">&ndash;</div></div>
+      <div class="card"><div class="lbl">Nodes online</div><div class="num" id="c-nodes">&ndash;</div></div>
+      <div class="card"><div class="lbl">Profiles</div><div class="num" id="c-profiles">&ndash;</div></div>
+    </div>
+    <h2>Nodes</h2>
+    <div id="ov-nodes" class="grid"></div>
+    <h2>Queue</h2>
+    <div id="ov-queue"></div>
+  </section>
+
+  <section id="view-nodes" class="view">
+    <h2>Deployments</h2>
+    <div id="nodes-table"></div>
+  </section>
+
+  <section id="view-queue" class="view">
+    <h2>Global queue</h2>
+    <div id="queue-table"></div>
+  </section>
+
+  <section id="view-activity" class="view">
+    <h2>Recent activity</h2>
+    <div id="activity-table"></div>
+  </section>
+
+  <section id="view-profiles" class="view">
+    <h2>Routing profiles</h2>
+    <div id="profiles-table"></div>
+    <h2>Aliases</h2>
+    <div id="aliases-table"></div>
+  </section>
+</main>
+<footer>read-only dashboard &middot; data: /admin/status &middot; refreshes every 2s</footer>
+
+<div id="login" style="display:none">
+  <div class="box">
+    <h3>Admin token required</h3>
+    <div class="err" id="login-err">Invalid token.</div>
+    <input type="password" id="login-token" placeholder="Bearer token" autocomplete="off">
+    <button id="login-btn">Unlock</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TOKEN_KEY = "llmgw-admin-token";
+let statusData = null, configData = null, lastUpdate = 0, authFailed = false;
+const ctl = new AbortController();
+window.addEventListener("unload", () => ctl.abort());
+
+function tok() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+async function api(path) {
+  const r = await fetch(path, { headers: tok() ? { Authorization: "***" + tok() } : {}, signal: ctl.signal });
+  if (r.status === 401) { showLogin(); throw new Error("unauthorized"); }
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+
+function showLogin(err) {
+  $("login").style.display = "flex";
+  $("login-err").style.display = err ? "block" : "none";
+  $("login-token").focus();
+}
+$("login-btn").onclick = () => {
+  sessionStorage.setItem(TOKEN_KEY, $("login-token").value.trim());
+  refresh().catch(() => showLogin(true));
+};
+$("login-token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("login-btn").click(); });
+
+function fmtMs(ms) {
+  if (ms == null) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s";
+  return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+}
+function shortId(id) { return id ? String(id).slice(0, 8) : "—"; }
+function healthLabel(h) {
+  return { healthy: "ONLINE", unavailable: "OFFLINE", disabled: "DISABLED", unknown: "UNKNOWN" }[h] || h.toUpperCase();
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function backendCfg(id) {
+  if (!configData) return {};
+  return (configData.backends || []).find((b) => b.id === id) || {};
+}
+
+function renderNodes(container, detailed) {
+  const list = (statusData && statusData.backends) || [];
+  if (!list.length) { container.innerHTML = '<div class="empty">No backends configured.</div>'; return; }
+  container.innerHTML = list.map((b) => {
+    const cfg = backendCfg(b.backend_id);
+    const pct = b.max_parallel ? Math.min(100, Math.round((b.active / b.max_parallel) * 100)) : 0;
+    if (!detailed) {
+      return `<div class="node">
+        <div class="top"><span class="dot ${dotClass(b.health)}"></span>
+          <span class="name">${esc(b.backend_id)}</span>
+          <span class="badge ${b.health}">${healthLabel(b.health)}</span></div>
+        <div class="sub">${esc(cfg.model_family || "")} ${esc(b.quantization || "")} &middot; rank ${b.quality_rank}</div>
+        <div class="load"><div class="bar"><div style="width:${pct}%"></div></div>
+          <span class="mono">${b.active} / ${b.max_parallel}</span></div>
+      </div>`;
+    }
+    return "";
+  }).join("");
+  if (detailed) {
+    container.innerHTML = `<table>
+      <tr><th>Node</th><th>Endpoint</th><th>Model / quant</th><th>Rank</th><th>Health</th><th>Active / cap</th><th>Enabled</th></tr>
+      ${list.map((b) => {
+        const cfg = backendCfg(b.backend_id);
+        return `<tr><td class="mono">${esc(b.backend_id)}</td>
+          <td class="mono">${esc(cfg.endpoint || "—")}</td>
+          <td>${esc(cfg.model_family || "—")} ${esc(b.quantization || "")}</td>
+          <td>${b.quality_rank}</td>
+          <td><span class="badge ${b.health}">${healthLabel(b.health)}</span></td>
+          <td class="mono">${b.active} / ${b.max_parallel}</td>
+          <td>${cfg.enabled === false ? "no" : "yes"}</td></tr>`;
+      }).join("")}</table>`;
+  }
+}
+function dotClass(h) {
+  return { healthy: "green", unavailable: "red", disabled: "yellow", unknown: "gray" }[h] || "gray";
+}
+
+function queueTable(rows) {
+  if (!rows.length) return '<div class="empty">Queue is empty.</div>';
+  return `<table><tr><th>#</th><th>Request</th><th>Profile</th><th>Session</th><th>Waited</th><th>Reason</th><th>Time left</th></tr>
+    ${rows.map((q, i) => `<tr><td>${i + 1}</td><td class="mono">${shortId(q.request_id)}</td>
+      <td>${esc(q.profile)}</td><td class="mono">${esc(q.session_label || "—")}</td>
+      <td>${fmtMs(q.age_ms)}</td><td>${esc(reasonLabel(q.reason))}</td><td>${fmtMs(q.time_left_ms)}</td></tr>`).join("")}</table>`;
+}
+function reasonLabel(r) {
+  return { no_capacity: "all nodes busy", no_eligible_backend: "no eligible node", session_busy: "same chat active", quality_wait: "waiting for better model" }[r] || r;
+}
+
+function renderActivity() {
+  const rows = (statusData && statusData.recent) || [];
+  if (!rows.length) { $("activity-table").innerHTML = '<div class="empty">No activity yet.</div>'; return; }
+  $("activity-table").innerHTML = `<table>
+    <tr><th>Request</th><th>Profile</th><th>Backend</th><th>Session</th><th>State</th><th>Queued</th><th>Total</th></tr>
+    ${rows.map((a) => `<tr><td class="mono">${shortId(a.request_id)}</td><td>${esc(a.profile)}</td>
+      <td class="mono">${esc(a.backend || "—")}</td><td class="mono">${esc(a.session_label || "—")}</td>
+      <td><span class="badge ${a.state}">${esc(a.state)}</span></td>
+      <td>${fmtMs(a.queued_ms)}</td><td>${fmtMs(a.total_ms)}</td></tr>`).join("")}</table>`;
+}
+
+function renderProfiles() {
+  if (!configData) { $("profiles-table").innerHTML = '<div class="empty">Loading config…</div>'; return; }
+  const ps = configData.profiles || [];
+  $("profiles-table").innerHTML = ps.length ? `<table>
+    <tr><th>Model ID</th><th>Strategy</th><th>Targets</th><th>Max rank</th><th>Wait for better</th><th>Priority</th></tr>
+    ${ps.map((p) => `<tr><td class="mono">${esc(p.id)}</td><td>${esc(p.strategy)}</td>
+      <td class="mono">${(p.targets || []).map(esc).join(", ")}</td>
+      <td>${p.max_rank ?? "—"}</td><td>${p.wait_for_better_model_ms} ms</td><td>${p.queue_priority}</td></tr>`).join("")}</table>`
+    : '<div class="empty">No profiles configured.</div>';
+  const al = Object.entries(configData.aliases || {});
+  $("aliases-table").innerHTML = al.length ? `<table><tr><th>Alias</th><th>Resolves to</th></tr>
+    ${al.map(([a, p]) => `<tr><td class="mono">${esc(a)}</td><td class="mono">${esc(p)}</td></tr>`).join("")}</table>`
+    : '<div class="empty">No aliases.</div>';
+}
+
+function render() {
+  const s = statusData;
+  const backends = (s && s.backends) || [];
+  const online = backends.filter((b) => b.health === "healthy").length;
+  $("c-active").textContent = s.active;
+  $("c-queued").textContent = s.queued;
+  $("c-nodes").textContent = backends.length ? `${online} / ${backends.length}` : "0 / 0";
+  $("c-profiles").textContent = configData ? (configData.profiles || []).length : "—";
+
+  const anyHealthy = backends.some((b) => b.health === "healthy");
+  $("health-dot").className = "dot " + (backends.length === 0 ? "gray" : anyHealthy ? "green" : "red");
+  const g = (s.gateway) || {};
+  $("meta").innerHTML = `v${esc(g.version || "?")} &middot; up ${fmtMs((g.uptime_secs || 0) * 1000)}<br>updated ${Math.max(0, Math.round((Date.now() - lastUpdate) / 1000))}s ago`;
+
+  // All-nodes-unavailable banner (exit-gate requirement).
+  const banner = $("banner");
+  if (backends.length > 0 && !anyHealthy && s.queued > 0) {
+    banner.style.display = "block";
+    banner.textContent = `All nodes unavailable — ${s.queued} request(s) waiting in the global queue.`;
+  } else if (backends.length > 0 && !anyHealthy) {
+    banner.style.display = "block";
+    banner.textContent = "All nodes unavailable.";
+  } else { banner.style.display = "none"; }
+
+  renderNodes($("ov-nodes"), false);
+  $("ov-queue").innerHTML = queueTable(((s.queue) || []).slice(0, 5));
+  renderNodes($("nodes-table"), true);
+  $("queue-table").innerHTML = queueTable((s.queue) || []);
+  renderActivity();
+  renderProfiles();
+}
+
+async function refresh() {
+  try {
+    const [st, cfg] = await Promise.all([api("/admin/status"), api("/admin/config")]);
+    statusData = st; configData = cfg; lastUpdate = Date.now();
+    authFailed = false;
+    $("login").style.display = "none";
+    render();
+  } catch (e) {
+    if (String(e.message).includes("unauthorized")) authFailed = true;
+    // On transient errors keep showing the last snapshot; update the meta line.
+    $("meta").textContent = "refresh failed: " + e.message;
+  }
+}
+
+// Tab switching.
+document.querySelectorAll("nav button").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
+    document.querySelectorAll(".view").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    $("view-" + b.dataset.view).classList.add("active");
+    if (b.dataset.view === "profiles") renderProfiles();
+  };
+});
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

@@ -229,3 +229,28 @@ Chronological, factual record. Never claim a command ran unless it actually ran.
 - The UI dashboard remains Phase 8.
 
 **Next action:** Phase 8 — built-in dashboard UI (`/ui`): HTML/JS single page polling `/admin/status` + `/metrics`-style data, node cards with health/active/capacity, queue and activity views, behind the same bearer auth.
+
+## Session 7, 2026-12-17 — Phase 8 complete
+
+**Scope:** Embedded dashboard UI (IMPLEMENTATION_PLAN Phase 8): `/ui` single-page app over the admin snapshot API.
+
+**Files added/changed**
+- `src/api/ui/index.html` (new, ~16 KB): self-contained dark-theme dashboard (plain HTML/CSS/JS, no framework, no external runtime dependency). Views: Overview (stat cards Active/Queued/Nodes-online/Profiles + node grid + queue preview), Nodes (full deployment table: endpoint, model/quant, rank, health, active/cap, enabled), Queue (position, request id, profile, redacted session label, waited, reason, time left), Activity (recent ring buffer with state badges), Profiles (strategy/targets/max-rank/wait-budget/priority + aliases). 2s polling with AbortController on unload; token prompt (sessionStorage) when `/admin/*` returns 401; all-nodes-unavailable banner; empty states for zero data; `—` for unknown metrics (never fabricated).
+- `src/api/ui.rs` (new): `GET /ui` and `GET /` serve the shell via `include_str!` (compiled into the binary). Shell is public static HTML (contains no state); all data comes from the bearer-protected `/admin/*` endpoints — an unauthenticated visitor sees an empty page plus the token prompt.
+- `src/api/mod.rs`: `/ui` + `/` routes registered outside the auth layer.
+
+**Verification**
+- `cargo test` → 104 passed, 0 failed (+2: dashboard served at `/ui` and `/` with correct content type; shell loads without token while `/admin/status` stays 401).
+- `cargo clippy --all-targets --all-features -- -D warnings` → 0; `cargo fmt --check` → clean.
+- Live browser verification (debug binary, loopback no-token config): overview cards (0 active / 0 queued / 0-of-3 online / 3 profiles), node cards pc1/pc2/pc3 with quant labels + ranks + capacity bars, "All nodes unavailable." banner (all backends down), "Queue is empty." zero state, Nodes/Activity/Profiles tabs all render correctly, meta line shows version/uptime/"updated 0s ago".
+- Exit-gate checklist: active-per-node and total-queue counts shown ✓; down nodes + all-unavailable condition shown ✓; zero data + stale/unknown monitor state handled ✓; no external runtime dependency ✓.
+
+**Decisions / deviations**
+- Polling (2s) instead of SSE for the MVP — explicitly allowed by the skill ("polling every 1–3 seconds is acceptable as a first iteration"); SSE event stream remains a future option.
+- `/ui` shell is unauthenticated static HTML by design (no secrets inside); data endpoints enforce auth (ADR-017). Documented in the ui.rs module header.
+- The queue view does not assign requests to nodes before dispatch (global queue, per skill semantics).
+
+**Risks / notes**
+- Bearer-token live testing via terminal commands is unreliable in this environment: the Hermes terminal tool mangles `Bearer <secret>` patterns in command input (verified via server-side raw header logging: the scheme literal arrived as `***`). Auth correctness is therefore proven by the in-process integration tests (full 401/200 matrix) rather than typed curl commands. Do not debug "401 with correct token" via terminal curl here — check test input mangling first.
+
+**Next action:** Phase 9 — resilience/security/operational polish: timeout matrix verification, rate protection review, logging redaction audit, CORS policy decision, operational docs (README/run instructions).

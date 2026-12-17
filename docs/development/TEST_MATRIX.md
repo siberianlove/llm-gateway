@@ -35,6 +35,9 @@
 | Admin | status snapshot matches scheduler under load (1 active + 1 queued) | integration | PASS | api::admin::admin_status_matches_scheduler_under_load |
 | Metrics | Prometheus format + per-backend series | integration | PASS | api::admin::metrics_prometheus_format |
 | Config | admin token precedence: YAML > token_env env var; empty ignored | unit | PASS | config::resolve_admin_token_precedence |
+| UI | dashboard served at /ui and / (text/html, embedded) | integration | PASS | api::ui::dashboard_served_at_ui_and_root |
+| UI | shell public without token; /admin/* stays protected | integration | PASS | api::ui::dashboard_shell_is_public_even_with_token |
+| UI | live render: cards/node-grid/banner/empty-states/tabs | manual (browser) | PASS | Session 7 live verification (debug binary, loopback) |
 | Sessions | same session has at most one active request | concurrency | PASS | scheduler::tests::same_session_serialized; queue::tests::select_skips_session_blocked_entries |
 | Sessions | no-session requests do not collide | unit | PASS | scheduler::tests::single_slot_race_no_double_reservation (all keyless); affinity::tests::extraction_empty_everywhere_is_none, normalization_rules, keyed_labels_are_stable_and_redacted |
 | Sessions | session-key precedence + normalization + redaction | unit | PASS | affinity::tests::extraction_precedence_configured_header_wins, extraction_falls_back_to_metadata, extraction_empty_everywhere_is_none |
