@@ -5,7 +5,7 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13)
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15)
 - Last updated: `2026-12-21 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
@@ -59,7 +59,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`Release v0.3.0 (ADR-021, Session 13) — first release with auto-generated notes + build provenance attestations (pipeline updated in Session 14); verify with gh attestation verify after the release run.`
+`None — v0.3.0 released and attested (WORK_LOG Session 15): run 50811089310 green after one macos-aarch64 rerun (ARM runner capacity), all 6 archives attestation-verified, checksums OK, body auto-generated. Next candidate work: deferred context-window routing (needs user go-ahead) or GPG signing (declined for now).`
 
 ## Risks / assumptions to verify
 
