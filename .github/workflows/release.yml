@@ -71,10 +71,17 @@ jobs:
     name: GitHub release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write # Sigstore identity for build provenance attestations
+      attestations: write # upload attestations to the GitHub attestations API
     steps:
       # gh infers the repository from the git checkout; without it,
       # `gh release create` fails with "not a git repository".
+      # fetch-depth: 0 -> full tag history for the release notes.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -84,11 +91,25 @@ jobs:
           cd dist
           sha256sum llm-gateway-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Release notes
+        run: |
+          prev=$(git tag --sort=-v:refname | grep -vx "$GITHUB_REF_NAME" | head -1)
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" "$prev" dist release-notes.md
+          cat release-notes.md
+      # Attest BEFORE creating the release: a provenance failure must stop
+      # the pipeline loudly instead of shipping an unattested release.
+      # GitHub-hosted runners + public repo => public-good Sigstore.
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/llm-gateway-*.tar.gz
+            dist/llm-gateway-*.zip
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
+            --notes-file release-notes.md \
             --target "$GITHUB_SHA"

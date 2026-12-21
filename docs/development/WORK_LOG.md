@@ -502,3 +502,57 @@ text-only nodes `multimodal: false`; the gateway never guesses (a misdeclared
 `true` on a text-only node fails at the upstream, by design).
 
 **Next action:** commit the ADR-021 slice.
+
+---
+
+## Session 14 — Release hygiene: descriptions, checksums, provenance (2026-12-21)
+
+**Goal:** user reported the published releases had no description ("только
+Full Changelog link") and asked about signing / at least published
+checksums.
+
+**Changes (retroactive, live on GitHub):**
+- `v0.1.0` body: highlights (phases 0–10), full 16-commit list in
+  `<details>`, embedded SHA-256 checksums, verification hint, note that it
+  predates attestations.
+- `v0.2.0` body: changelog (v0.1.0..v0.2.0), ADR-020 summary, embedded
+  checksums, same notes.
+
+**Changes (future releases):**
+- `scripts/release-notes.sh` — single source of truth for the notes body
+  (What's changed + compare link + embedded checksums + verify/attest
+  hints); tested locally against v0.2.0.
+- `.github/workflows/release.yml`:
+  - release job permissions `id-token: write` + `attestations: write`;
+    checkout `fetch-depth: 0` (tag history for notes);
+  - "Release notes" step calls the script with prev tag
+    (`git tag --sort=-v:refname | grep -vx current | head -1`);
+  - `actions/attest@v4` build-provenance attestations for the six archives,
+    placed BEFORE `gh release create` so a provenance failure stops the
+    pipeline loudly instead of shipping an unattested release;
+  - `--notes-file` replaces `--generate-notes` (which produced near-empty
+    bodies because the repo has no PRs).
+
+**Notes:**
+- Repo is PUBLIC → artifact attestations are available on GitHub Free plans
+  (private repos need Enterprise Cloud). Verified `actions/attest@v4` tag
+  exists.
+- v0.1.0/v0.2.0 cannot be retroactively attested — an attestation must bind
+  to the workflow run that BUILT the artifacts; faking it in a new run
+  would misrepresent the builder. Checksums (already published, now also
+  embedded in the bodies) are the integrity story for those two.
+- Attestation verification for future releases:
+  `gh attestation verify <file> -R siberianlove/llm-gateway`.
+
+**Verification:** YAML parses (ruby); `release-notes.sh` tested locally;
+prev-tag selection tested for v0.3.0/v0.2.0; both release bodies read back
+via `gh release view` (v0.1.0: 3,821 chars; v0.2.0: sections present).
+
+**Known limitation (unchanged):** no macOS codesign/notarization or Windows
+Authenticode (would need an Apple Developer account / code-signing
+cert). Provenance attestations + checksums cover integrity and build
+origin; GPG detached signatures remain an option if key-based signing is
+wanted.
+
+**Next action:** commit; the next tagged release (v0.3.0) is the first with
+auto-notes + attestations.

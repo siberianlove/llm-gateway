@@ -23,6 +23,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 - Actor scheduler, session precedence, strategy-A streaming wait, queue limits, retry policy, admin security: ADR-005..ADR-011; per-strategy selection semantics: ADR-015 (see `DECISIONS.md`).
 - Chained gateways (ADR-020): each gateway serves `GET /slots` (llama.cpp shape, admin auth subtree); opt-in per-backend `use_slots_for_capacity` lets an upstream cap dispatch at the downstream's real free-slot count — ceiling only, reservations remain the source of truth.
 - Multimodal routing (ADR-021): per-backend `multimodal: Option<bool>` — unset/`true` = no restriction (user caveat), `false` = text-only; image requests (structural scan, images never fetched) never route to `false` backends; no capable target → 400 `vision_not_supported` at submit.
+- Release hygiene (Session 14): published v0.1.0/v0.2.0 bodies filled (changelog + embedded checksums); future releases get auto-generated notes (`scripts/release-notes.sh`) and Sigstore build provenance attestations (`actions/attest@v4`) — repo is public, so attestations work on Free plans.
 
 ## Current phase result
 
@@ -58,7 +59,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`Commit the ADR-021 slice (multimodal routing, Session 13) — fmt/clippy/test green (131 passed); then decide on a release.`
+`Release v0.3.0 (ADR-021, Session 13) — first release with auto-generated notes + build provenance attestations (pipeline updated in Session 14); verify with gh attestation verify after the release run.`
 
 ## Risks / assumptions to verify
 
