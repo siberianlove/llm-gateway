@@ -56,7 +56,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`Commit the ADR-020 slice (Session 12): 11 modified files, all checks green (fmt/clippy/test 121 passed, stand demo exit 0). Awaiting user go-ahead.`
+`None — ADR-020 released as v0.2.0 (WORK_LOG Session 12): commits 3f3a2bd + 931a35c pushed, release run 50768409600 green, 7 assets published, checksums verified.`
 
 ## Risks / assumptions to verify
 

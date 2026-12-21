@@ -437,5 +437,14 @@ direction ("давай, имя ок — оформляй ADR-020 и реализ
 burst faster than the probe interval can still over-commit (documented in
 ADR-020); full atomicity would need a try-reserve endpoint downstream.
 
-**Next action:** commit the ADR-020 slice (11 modified files; all checks
-green) — awaiting user go-ahead.
+**Outcome (Session 12, completed):**
+- ADR-020 slice committed as `3f3a2bd`; version bumped to 0.2.0 (`931a35c`);
+  main pushed, tag `v0.2.0` pushed.
+- Release run **50768409600**: green on the first attempt — all six platform
+  builds + release job. Release `v0.2.0` published (not a draft) with 7
+  assets: six platform archives + `SHA256SUMS.txt`.
+- Verified locally: `shasum -a 256 -c` on `llm-gateway-macos-aarch64.tar.gz`
+  → OK; extracted binary reports `llm-gateway 0.2.0`.
+- CI run on main (50768400431): success.
+
+**Next action:** none — v0.2.0 released.
