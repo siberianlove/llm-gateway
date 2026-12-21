@@ -94,6 +94,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/status", get(admin::status))
         .route("/admin/config", get(admin::config_dump))
         .route("/metrics", get(metrics::prometheus))
+        // llama.cpp-compatible slot view (ADR-020): same auth subtree, so a
+        // chained gateway can read real downstream capacity with the same
+        // bearer/loopback rule as /admin/* and /metrics.
+        .route("/slots", get(admin::slots))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin::require_admin,

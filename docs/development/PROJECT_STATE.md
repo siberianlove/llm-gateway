@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test)
-- Last updated: `2026-12-17 22:35 +05`
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling implemented (Session 12)
+- Last updated: `2026-12-21 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -21,6 +21,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 - Quantization preference is explicit configuration, not an inferred universal ranking (ADR-003 + config schema).
 - Dashboard must show global active/queued counts and per-node/model active capacity (ADR-014).
 - Actor scheduler, session precedence, strategy-A streaming wait, queue limits, retry policy, admin security: ADR-005..ADR-011; per-strategy selection semantics: ADR-015 (see `DECISIONS.md`).
+- Chained gateways (ADR-020): each gateway serves `GET /slots` (llama.cpp shape, admin auth subtree); opt-in per-backend `use_slots_for_capacity` lets an upstream cap dispatch at the downstream's real free-slot count — ceiling only, reservations remain the source of truth.
 
 ## Current phase result
 
@@ -40,8 +41,9 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Phase 10 (CI): `.github/workflows/ci.yml` — fmt/clippy/test on linux x64+arm64, macOS arm64+x64, Windows x64+arm64, plus release LTO build (`--locked`) on linux x64.
   - Phase 10 (real-node smoke, PASS): against the auth-protected `https://llm.siberianlove.ru` (llama-swap front, model `qwen4-35b-mtp`): `/health` probe 200 with `Authorization` → node healthy; `/v1/models` 200; live non-stream completion 200 (1.1s, real tokens); live stream → 25 SSE frames + `[DONE]` (`text/event-stream`); clean graceful shutdown (exit 0). Checklist items 1/2/4/5/8 verified live; item 3 (slots/metrics absence) is handled by design (never affects health); item 6 (queueing) and item 7 (/metrics under load) are covered by the automated suite rather than the single-node live run.
   - Phase 10 (A-17 closed): `no_retry_after_stream_bytes_committed` — mid-stream upstream failure after committed bytes terminates the stream; upstream hit counter stays 1 (no retry post-commit, ADR-009). ACCEPTANCE A-17 flipped NOT TESTED → PASS; all A-01..A-25 now PASS.
+  - Post-v0.1.0 (ADR-020, Session 12): `/slots` capacity ceiling for chained gateways — gateway-side `GET /slots` (llama.cpp shape, admin auth subtree), pure `parse_slot_counts`, cap-only `free_slots` clamp behind opt-in `use_slots_for_capacity` (default off). 8 new tests; total 121 passed. A→B stand demo (`run_demo_slots.py`): blindness closed — A queues with `no_capacity` while B is externally saturated; no over-commit into B's hidden queue; dispatch on recovery.
 - Verification run:
-  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 113 passed, 0 failed — all OK; see WORK_LOG Sessions 8–10.
+  - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 121 passed, 0 failed — all OK; see WORK_LOG Sessions 8–12.
 - Known gaps / blockers:
   - CI matrix first green run pending (watch `.github/workflows/ci.yml` on the final push; expected green — pure-Rust deps, rustls, cfg-guarded signals).
   - Temporary `#![allow(dead_code)]` retained deliberately (scoped, documented in `main.rs`): bin crate with test-exercised helpers + documented domain-model surface; genuinely dead code was removed.
@@ -54,7 +56,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`Handoff complete. Optional: verify CI green on origin/main and tag a release (e.g. v0.1.0).`
+`Commit the ADR-020 slice (Session 12): 11 modified files, all checks green (fmt/clippy/test 121 passed, stand demo exit 0). Awaiting user go-ahead.`
 
 ## Risks / assumptions to verify
 

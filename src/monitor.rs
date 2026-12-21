@@ -4,7 +4,9 @@
 //! time-stamped state. Optional `/slots` and `/metrics` observations are
 //! tolerated: a missing or malformed optional endpoint never marks a node
 //! offline (skill: llama-cpp integration notes). Gateway reservations remain
-//! the source of truth for capacity; observations here are corroborating only.
+//! the source of truth for capacity; `/slots` counts become a capacity
+//! *ceiling* only when the backend opts in via `use_slots_for_capacity`
+//! (ADR-020) — they can reduce, never increase, dispatchable capacity.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -36,10 +38,21 @@ pub enum NodeHealth {
     Disabled,
 }
 
-/// Raw, bounded `/slots` observation (JSON text truncated). Display-only.
+/// Parsed `/slots` slot accounting (ADR-020). `total` is the number of slots
+/// the backend reports; `busy` is how many are currently `is_processing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotCounts {
+    pub total: usize,
+    pub busy: usize,
+}
+
+/// `/slots` observation: bounded raw JSON text (for display) plus the parsed
+/// slot counts used for capacity clamping (ADR-020). `counts` is `None` when
+/// the body was not a valid llama.cpp `/slots` array.
 #[derive(Debug, Clone)]
 pub struct SlotsObservation {
     pub text: String,
+    pub counts: Option<SlotCounts>,
 }
 
 /// Snapshot of one backend's monitor state. Read-only; safe to clone and
@@ -295,9 +308,16 @@ async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state
         {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
+                    // Parse the FULL body before truncation: `/slots` objects
+                    // carry large `params` blobs, so parsing a truncated body
+                    // would systematically fail (ADR-020).
+                    let counts = parse_slot_counts(&text);
                     // Bound stored payload; raw JSON kept for display only.
                     let truncated: String = text.chars().take(2048).collect();
-                    state.slots = Some(SlotsObservation { text: truncated });
+                    state.slots = Some(SlotsObservation {
+                        text: truncated,
+                        counts,
+                    });
                 }
             }
             _ => {
@@ -324,6 +344,29 @@ async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state
             }
         }
     }
+}
+
+/// Tolerant `/slots` parser (ADR-020): extract `(total, busy)` from a
+/// llama.cpp `/slots` JSON array. Returns `None` for anything that is not a
+/// JSON array of objects (malformed body, error page, non-array) — callers
+/// then fall back to reservation-only capacity and never mark the node down.
+fn parse_slot_counts(text: &str) -> Option<SlotCounts> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let slots = value.as_array()?;
+    let mut busy = 0;
+    for slot in slots {
+        if !slot.is_object() {
+            // Not a llama.cpp slots array (e.g. `[1,2,3]`): fall back.
+            return None;
+        }
+        if slot.get("is_processing").and_then(|p| p.as_bool()) == Some(true) {
+            busy += 1;
+        }
+    }
+    Some(SlotCounts {
+        total: slots.len(),
+        busy,
+    })
 }
 
 fn push_bounded<T>(q: &mut VecDeque<T>, item: T, max: usize) {
@@ -410,6 +453,7 @@ mod tests {
             },
             slots_path: Some("/slots".into()),
             metrics_path: Some("/metrics".into()),
+            use_slots_for_capacity: false,
             authorization: None,
         }
     }
@@ -569,10 +613,46 @@ mod tests {
         probe_once(&http, &backend, &states).await;
         let s = states.get("n1").await.unwrap();
         assert_eq!(s.health, NodeHealth::Healthy);
-        assert!(s.slots.is_some());
-        assert!(s.slots.unwrap().text.contains("is_processing"));
+        let slots = s.slots.as_ref().expect("slots observation captured");
+        assert!(slots.text.contains("is_processing"));
+        assert_eq!(slots.counts, Some(SlotCounts { total: 1, busy: 0 }));
         assert_eq!(s.metrics.get("llama:tokens_predicted_total"), Some(&42.0));
         assert_eq!(s.metrics.get("other"), Some(&1.5));
+    }
+
+    #[test]
+    fn parse_slot_counts_tolerant() {
+        // llama.cpp-shaped array, mixed busy/free slots.
+        let text = r#"[
+            {"id":0,"id_task":135,"n_ctx":65536,"speculative":false,"is_processing":true,
+             "params":{"n_predict":-1,"seed":4294967295}},
+            {"id":1,"id_task":-1,"n_ctx":65536,"speculative":false,"is_processing":false,
+             "params":{}}
+        ]"#;
+        assert_eq!(
+            parse_slot_counts(text),
+            Some(SlotCounts { total: 2, busy: 1 })
+        );
+
+        // Empty array is valid: zero slots, zero busy.
+        assert_eq!(
+            parse_slot_counts("[]"),
+            Some(SlotCounts { total: 0, busy: 0 })
+        );
+
+        // Missing or non-boolean is_processing counts as free; still parses.
+        let text = r#"[{"id":0},{"id":1,"is_processing":"yes"},{"id":2,"is_processing":true}]"#;
+        assert_eq!(
+            parse_slot_counts(text),
+            Some(SlotCounts { total: 3, busy: 1 })
+        );
+
+        // Anything else falls back to None (never health-impacting).
+        assert_eq!(parse_slot_counts(""), None);
+        assert_eq!(parse_slot_counts("not json"), None);
+        assert_eq!(parse_slot_counts("{}"), None);
+        assert_eq!(parse_slot_counts("[1,2,3]"), None);
+        assert_eq!(parse_slot_counts("null"), None);
     }
 
     #[tokio::test]

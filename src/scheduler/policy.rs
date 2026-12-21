@@ -77,8 +77,9 @@ pub struct PolicyInput<'a> {
     /// Monitor snapshot (health + latency samples).
     pub states: &'a HashMap<String, NodeState>,
     /// Gateway-side in-flight reservations — the source of truth for
-    /// occupancy (architecture invariant: `/slots` and `/metrics` are only
-    /// corroborating observations).
+    /// occupancy. `/slots` and `/metrics` are corroborating observations;
+    /// with `use_slots_for_capacity` a backend's `/slots` counts may only
+    /// *reduce* dispatchable capacity, never increase it (ADR-020).
     pub reservations: &'a HashMap<BackendId, usize>,
     /// Session affinity hint (last successful backend), if any.
     pub affinity: Option<&'a BackendId>,
@@ -131,7 +132,27 @@ pub fn has_eligible(inp: &PolicyInput) -> bool {
 
 fn free_slots(inp: &PolicyInput, b: &BackendConfig) -> usize {
     let used = inp.reservations.get(&b.id).copied().unwrap_or(0);
-    (b.max_parallel as usize).saturating_sub(used)
+    let quota = (b.max_parallel as usize).saturating_sub(used);
+    // ADR-020: when opted in, a valid `/slots` observation acts only as a
+    // conservative ceiling — it can reduce free capacity, never increase it.
+    // Missing/malformed observations (or the flag off) leave `quota` intact,
+    // so "missing never penalises" still holds.
+    match observed_free(inp, b) {
+        Some(observed) => quota.min(observed),
+        None => quota,
+    }
+}
+
+/// Backend-reported free slots from `/slots` (ADR-020), or `None` when the
+/// flag is off or no valid observation exists. Busy slots are those with
+/// `is_processing == true`; the count is a snapshot, so it may lag reality.
+fn observed_free(inp: &PolicyInput, b: &BackendConfig) -> Option<usize> {
+    if !b.use_slots_for_capacity {
+        return None;
+    }
+    let state = inp.states.get(&b.id)?;
+    let counts = state.slots.as_ref()?.counts?;
+    Some(counts.total.saturating_sub(counts.busy))
 }
 
 fn has_free(inp: &PolicyInput, b: &BackendConfig) -> bool {
@@ -360,7 +381,7 @@ pub fn decide(inp: &PolicyInput) -> PolicyOutcome {
 mod tests {
     use super::*;
     use crate::config::{HealthConfig, Strategy};
-    use crate::monitor::NodeHealth;
+    use crate::monitor::{NodeHealth, SlotCounts, SlotsObservation};
     use std::collections::{BTreeMap, VecDeque};
 
     fn backend(id: &str, rank: u32, max_parallel: u32) -> BackendConfig {
@@ -382,6 +403,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            use_slots_for_capacity: false,
             authorization: None,
         }
     }
@@ -452,6 +474,79 @@ mod tests {
     const T0: Duration = Duration::from_secs(1_000_000);
     fn at(offset_ms: u64) -> Instant {
         Instant::now() + T0 + Duration::from_millis(offset_ms)
+    }
+
+    // ---- ADR-020: /slots capacity ceiling (use_slots_for_capacity) ----
+
+    /// Healthy state carrying a valid `/slots` observation.
+    fn states_with_slots(id: &str, total: usize, busy: usize) -> HashMap<String, NodeState> {
+        let mut st = states_with(&[(id, NodeHealth::Healthy)]);
+        st.get_mut(id).unwrap().slots = Some(SlotsObservation {
+            text: String::new(),
+            counts: Some(SlotCounts { total, busy }),
+        });
+        st
+    }
+
+    #[test]
+    fn slots_ceiling_can_reduce_capacity() {
+        // max_parallel=2, but the downstream /slots says its only slot is
+        // busy: the ceiling must block dispatch.
+        let mut b = backend("b1", 0, 2);
+        b.use_slots_for_capacity = true;
+        let bs = vec![b];
+        let st = states_with_slots("b1", 1, 1);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::NothingDispatchable => {}
+            other => panic!("expected ceiling to block dispatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slots_ceiling_never_increases_capacity() {
+        // Quota is exhausted (1 of 1 reserved); a generous observation
+        // (4 free slots) must NOT open capacity beyond the quota.
+        let mut b = backend("b1", 0, 1);
+        b.use_slots_for_capacity = true;
+        let bs = vec![b];
+        let st = states_with_slots("b1", 4, 0);
+        let r = res(&[("b1", 1)]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::NothingDispatchable => {}
+            other => panic!("ceiling must never increase capacity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slots_observation_ignored_when_flag_off() {
+        // Same saturated observation, flag off -> reservation-only quota.
+        let bs = vec![backend("b1", 0, 1)]; // use_slots_for_capacity: false
+        let st = states_with_slots("b1", 1, 1);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("flag off must ignore /slots, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slots_ceiling_falls_back_without_observation() {
+        // Flag on but no /slots observation -> quota intact ("missing
+        // never penalises").
+        let mut b = backend("b1", 0, 2);
+        b.use_slots_for_capacity = true;
+        let bs = vec![b];
+        let st = states_with(&[("b1", NodeHealth::Healthy)]); // slots: None
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("missing observation must not penalise, got {other:?}"),
+        }
     }
 
     // ---- quality ----

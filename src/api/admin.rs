@@ -100,6 +100,41 @@ pub async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (StatusCode::OK, Json(body))
 }
 
+/// `GET /slots` — llama.cpp-compatible slot view of this gateway's own
+/// capacity (ADR-020). One slot per `max_parallel` of each backend, in
+/// configuration order; a slot is `is_processing: true` while covered by an
+/// in-flight reservation. A downstream gateway in a chain can read this via
+/// its monitor (opt-in `use_slots_for_capacity`) to cap dispatch at this
+/// gateway's real free capacity instead of over-committing blindly.
+///
+/// Corroborating observation, never a source of truth: reservations remain
+/// authoritative here as everywhere else. The count is a snapshot and may
+/// lag reality by one probe interval. Same auth as the rest of the admin
+/// subtree (ADR-011).
+pub async fn slots(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let snap = state.scheduler.snapshot().await;
+    let mut slots = Vec::new();
+    let mut id = 0usize;
+    for b in &snap.backends {
+        let busy = b.active.min(b.max_parallel as usize);
+        for local in 0..b.max_parallel as usize {
+            let processing = local < busy;
+            slots.push(json!({
+                "id": id,
+                // Synthetic stand-in for a llama.cpp task id: positive while
+                // the slot is reserved, -1 when idle. No real task ids exist
+                // at gateway level.
+                "id_task": if processing { id as i64 } else { -1 },
+                "speculative": false,
+                "is_processing": processing,
+                "params": {},
+            }));
+            id += 1;
+        }
+    }
+    (StatusCode::OK, Json(slots))
+}
+
 /// `GET /admin/config` — sanitized configuration dump built from an
 /// explicit allowlist (same spirit as the upstream header allowlist,
 /// ADR-010). `admin.token` is intentionally never rendered.
@@ -183,6 +218,7 @@ mod tests {
             },
             slots_path: None,
             metrics_path: None,
+            use_slots_for_capacity: false,
             authorization: None,
         }
     }
@@ -290,6 +326,17 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         let resp = client
             .get(format!("{base}/metrics"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // /slots is protected the same way (ADR-020).
+        let resp = client.get(format!("{base}/slots")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = client
+            .get(format!("{base}/slots"))
             .bearer_auth("secret-token")
             .send()
             .await
@@ -483,6 +530,121 @@ mod tests {
         let queue = v["queue"].as_array().unwrap();
         assert_eq!(queue.len(), 1);
         let _ = (t1, t2);
+    }
+
+    #[tokio::test]
+    async fn slots_endpoint_reports_llama_cpp_shape() {
+        // max_parallel=2 -> two slots, all idle with no reservations.
+        let base = spawn_gateway(config_with(
+            vec![backend_cfg("b1", "http://127.0.0.1:9".into(), 2, 1)],
+            vec![ProfileConfig {
+                id: "p1".into(),
+                display_name: "p1".into(),
+                strategy: Strategy::Quality,
+                targets: vec!["b1".into()],
+                max_rank: None,
+                wait_for_better_model_ms: 0,
+                queue_priority: 0,
+            }],
+            None,
+        ))
+        .await;
+        let v: serde_json::Value = reqwest::Client::new()
+            .get(format!("{base}/slots"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slots = v.as_array().expect("llama.cpp /slots is a JSON array");
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0]["id"], 0);
+        assert_eq!(slots[1]["id"], 1);
+        assert!(
+            slots
+                .iter()
+                .all(|s| s["is_processing"] == serde_json::json!(false))
+        );
+        assert!(slots.iter().all(|s| s["id_task"] == serde_json::json!(-1)));
+    }
+
+    #[tokio::test]
+    async fn slots_endpoint_shows_reservations_as_busy() {
+        // Slow upstream holds the only slot: /slots must report it busy.
+        async fn slow() -> axum::response::Response {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"id":"x","object":"chat.completion","choices":[],"usage":{}}"#,
+                ))
+                .unwrap()
+        }
+        let up = spawn_mock(
+            axum::Router::new().route("/v1/chat/completions", axum::routing::post(slow)),
+        )
+        .await;
+        let base = spawn_gateway(config_with(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 1)],
+            vec![ProfileConfig {
+                id: "p1".into(),
+                display_name: "p1".into(),
+                strategy: Strategy::Quality,
+                targets: vec!["b1".into()],
+                max_rank: None,
+                wait_for_better_model_ms: 0,
+                queue_priority: 0,
+            }],
+            None,
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({
+            "model": "p1",
+            "messages": [{"role": "user", "content": "x"}]
+        });
+        let _t = tokio::spawn({
+            let client = client.clone();
+            let base = base.clone();
+            let body = body.clone();
+            async move {
+                client
+                    .post(format!("{base}/v1/chat/completions"))
+                    .json(&body)
+                    .header("x-session-id", "sA")
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        });
+        // Poll until the reservation shows up as a busy slot.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let slots = loop {
+            let v: serde_json::Value = client
+                .get(format!("{base}/slots"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let busy = v
+                .as_array()
+                .map(|a| a.iter().any(|s| s["is_processing"] == true))
+                .unwrap_or(false);
+            if busy {
+                break v;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("/slots never showed a busy slot: {v}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let slots = slots.as_array().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0]["is_processing"], true);
     }
 
     #[tokio::test]

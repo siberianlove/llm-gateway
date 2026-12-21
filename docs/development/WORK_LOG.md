@@ -379,3 +379,63 @@ codesigning (out of scope; users verify via SHA256).
 
 **Next action:** none — release pipeline done. Future `v*` tags build and
 publish automatically.
+
+## Session 12 — ADR-020: `/slots` capacity ceiling for chained gateways
+
+**Goal:** close the demonstrated chained-topology blindness (A over-committing
+into B's hidden queue) using only llama.cpp-compatible endpoints, per user
+direction ("давай, имя ок — оформляй ADR-020 и реализуй").
+
+**Changes**
+- `src/config.rs`: new per-backend opt-in flag `use_slots_for_capacity`
+  (bool, default `false`) on `RawBackend`/`BackendConfig`, resolved in
+  `validate()`. `deny_unknown_fields` keeps old configs compatible (flag
+  defaults when absent).
+- `src/monitor.rs`: `SlotCounts { total, busy }` + `SlotsObservation.counts`;
+  pure parser `parse_slot_counts` (llama.cpp array of objects; `is_processing:
+  true` = busy; non-array / non-object element / malformed → `None` = no cap);
+  full body parsed before the 2 KiB display truncation.
+- `src/scheduler/policy.rs`: `free_slots()` clamps the reservation quota with
+  the observed free-slot count when the flag is on:
+  `min(max_parallel − reservations, total − busy)`. Cap-only: the observation
+  can reduce, never increase, dispatchable capacity; missing observation →
+  unchanged quota ("missing never penalises"). No scheduler change needed —
+  `try_assign_now` and `dispatch_pass` both route through `policy::decide`,
+  and the scheduler is a single-owner actor (no gate race).
+- `src/api/admin.rs` + `src/api/mod.rs`: gateway-side `GET /slots` (llama.cpp
+  shape: one slot per `max_parallel` per backend, `is_processing` = covered by
+  an in-flight reservation), inside the `require_admin` auth subtree
+  (ADR-011/017). Read-only snapshot; may lag reality by one probe interval.
+- `docs/development/DECISIONS.md`: ADR-020 appended.
+- `examples/gateway.yaml`: flag documented (default off).
+- Invariant comments updated: `monitor.rs` header, `policy.rs` `PolicyInput`.
+- Skill reference `references/gateway-chaining.md`: visibility-boundary
+  section corrected (previously: "no `/slots` endpoint", observations "never
+  enter a scheduling decision"); verification recipe notes flag-on behavior.
+
+**Verification**
+- `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` → clean.
+- `cargo test` → **121 passed, 0 failed** (113 + 8 new:
+  `use_slots_for_capacity_defaults_off_and_opt_in_parses`,
+  `parse_slot_counts_tolerant`, 4× policy ceiling tests,
+  `slots_endpoint_reports_llama_cpp_shape`,
+  `slots_endpoint_shows_reservations_as_busy`; plus `/slots` 401/200
+  assertions added to `admin_requires_bearer_when_token_set`).
+- `--check-config` OK on both chain configs with the flag (and old configs
+  without the flag remain valid).
+- A→B stand (loopback, mock sleep 4s, B `max_parallel: 1`, A `max_parallel: 2`)
+  re-run with `use_slots_for_capacity: true` (`run_demo_slots.py`, exit 0):
+  Phase 1 — B saturated by 3 direct requests: B active=1 queue=2, `/slots`
+  1 slot 1 busy; A's own reservations still 0 (load external). After one
+  probe interval A's model is capped. Phase 2 — 1 request through A: **A
+  queued it itself** (`queued=1, reason=no_capacity`, reservations stay 0);
+  B's queue did not grow from A's traffic (flag-OFF baseline pushed it into
+  B's hidden queue, B queue_depth=3). Phase 3 — after B drains, A dispatched
+  the queued request → 200; final state B idle, 0 busy slots.
+
+**Known limitation:** the ceiling is a snapshot, eventually consistent — a
+burst faster than the probe interval can still over-commit (documented in
+ADR-020); full atomicity would need a try-reserve endpoint downstream.
+
+**Next action:** commit the ADR-020 slice (11 modified files; all checks
+green) — awaiting user go-ahead.

@@ -44,6 +44,11 @@ backends:
     # Optional observations (absence never marks a node offline):
     slots_path: "/slots"
     metrics_path: "/metrics"
+    # ADR-020 (opt-in): let this backend's `/slots` observation cap dispatch
+    # at the downstream's real free-slot count — useful when the backend is
+    # another gateway in a chain. Can only REDUCE capacity, never increase
+    # it; missing/malformed `/slots` falls back to max_parallel - reservations.
+    use_slots_for_capacity: false
     # Optional upstream auth (sent verbatim as `Authorization` on health,
     # slots, metrics, and chat requests). Prefer `authorization_env` so the
     # secret stays out of this file; a YAML literal wins when both are set.

@@ -186,6 +186,11 @@ pub struct RawBackend {
     pub slots_path: Option<String>,
     #[serde(default = "default_metrics_path")]
     pub metrics_path: Option<String>,
+    /// ADR-020: opt-in `/slots` capacity ceiling. When true, this backend's
+    /// `/slots` observation can only *reduce* dispatchable capacity (never
+    /// increase it); reservations remain the source of truth. Default off.
+    #[serde(default)]
+    pub use_slots_for_capacity: bool,
     /// Verbatim `Authorization` header value sent to this backend (ADR-019).
     /// A literal is supported for convenience; prefer `authorization_env`
     /// so the secret stays out of the YAML file.
@@ -316,6 +321,8 @@ pub struct BackendConfig {
     pub health: HealthConfig,
     pub slots_path: Option<String>,
     pub metrics_path: Option<String>,
+    /// ADR-020: `/slots` capacity-ceiling opt-in (default off). See RawBackend.
+    pub use_slots_for_capacity: bool,
     /// Resolved verbatim `Authorization` header value (ADR-019): YAML literal
     /// or the `authorization_env` environment variable. Never logged, never
     /// rendered by `/admin/config` (only a boolean flag is exposed there).
@@ -511,6 +518,7 @@ impl RawConfig {
                 },
                 slots_path: rb.slots_path.clone(),
                 metrics_path: rb.metrics_path.clone(),
+                use_slots_for_capacity: rb.use_slots_for_capacity,
                 authorization,
             });
         }
@@ -735,6 +743,24 @@ profiles:
         assert_eq!(cfg.backends[0].backend_model, "n1"); // falls back to id
         assert_eq!(cfg.backends[0].max_parallel, 1);
         assert!(cfg.backends[0].enabled);
+    }
+
+    #[test]
+    fn use_slots_for_capacity_defaults_off_and_opt_in_parses() {
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert!(
+            !cfg.backends[0].use_slots_for_capacity,
+            "ADR-020 flag must default off"
+        );
+
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, use_slots_for_capacity: true}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("flag must parse");
+        assert!(cfg.backends[0].use_slots_for_capacity);
     }
 
     #[test]
