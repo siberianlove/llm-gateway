@@ -60,7 +60,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`Releasing v0.3.1 (ADR-022 empty-/slots fix, WORK_LOG Session 16): commit fix + docs, bump version, tag, verify release run. Next candidate work after: deferred context-window routing (needs user go-ahead) or GPG signing (declined for now).`
+`None — v0.3.1 released and attested (WORK_LOG Session 16): run 50849111578 green first try (no rerun), all 6 archives attestation-verified, checksums OK, binary reports 0.3.1. Next candidate work: deferred context-window routing (needs user go-ahead) or GPG signing (declined for now).`
 
 ## Risks / assumptions to verify
 

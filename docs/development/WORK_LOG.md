@@ -625,4 +625,13 @@ comments), `src/scheduler/policy.rs` (`free_slots` comment + test
 `parse_slot_counts_tolerant` updated: `[]` → `None`). Grep for corrupted
 `authorization` tokens clean.
 
-**Next action:** release v0.3.1 (patch) with this fix.
+**Release:** `chore: bump version to 0.3.1` (820e3ba) → tag `v0.3.1` →
+run 50849111578 **green first try** (6/6 builds, no rerun; release job
+15s). Verified: 7 assets; `shasum -a 256 -c SHA256SUMS.txt` all OK;
+`gh attestation verify` exit 0 on all 6 archives; body auto-generated
+(3 commits + embedded checksums); `./llm-gateway --version` →
+`llm-gateway 0.3.1`.
+
+**Next action:** none — v0.3.1 is live. Candidate next work: deferred
+context-window routing (needs user go-ahead) or GPG signing (declined
+for now).
