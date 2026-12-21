@@ -65,6 +65,24 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 - Strategy-A queued-stream behavior with real clients (idle timeouts) — validate at Phase 6/10.
 - Backend max parallel capacity and slot reporting vary by deployment; default `max_parallel` conservatively.
 
+## Deferred ideas (proposed, not approved — do not implement without a new go-ahead)
+
+- **Context-window-aware routing** (2026-12-21, deferred by user: "Пока что мне
+  это не нравится"). Proposal: per-backend `context_window: <tokens>` config
+  (unset = no constraint, "missing never penalises"); prompt-size estimate as a
+  pure function (per-script char heuristic — latin ~4 chars/token, cyrillic
+  ~2.5, CJK ~1, + ~4 tokens/message template overhead + `max_tokens`/
+  `max_completion_tokens` reserve; deliberately over-estimating, since
+  under-estimating risks post-commit upstream overflow); policy eligibility
+  filter `estimate <= context_window` so the quality strategy naturally falls
+  back to a larger-window backend; 400 `context_length_exceeded` at submit
+  (before queueing — size does not change while waiting) when no eligible
+  backend fits. Out of scope even if revived: `/props` `n_ctx` discovery,
+  `/tokenize` exact counting, per-profile overrides. Confirmed facts:
+  llama.cpp `GET /props` returns `default_generation_settings.n_ctx`;
+  `POST /tokenize` exists; our request path is raw-JSON passthrough with
+  `messages` validated at `api/chat.rs:116`.
+
 ## Phase 10 manual checklist — real-node smoke (run before tagging)
 
 Blocked in the build environment (no reachable llama.cpp node; verified 2026-12-17:

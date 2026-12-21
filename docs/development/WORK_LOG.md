@@ -448,3 +448,8 @@ ADR-020); full atomicity would need a try-reserve endpoint downstream.
 - CI run on main (50768400431): success.
 
 **Next action:** none — v0.2.0 released.
+
+**Addendum:** a context-window-aware routing proposal (per-backend
+`context_window` + prompt-size estimate + eligibility filter) was presented
+after the release and deferred by the user — recorded under "Deferred ideas"
+in `PROJECT_STATE.md`. No code written.
