@@ -142,8 +142,9 @@ fn free_slots(inp: &PolicyInput, b: &BackendConfig) -> usize {
     let quota = (b.max_parallel as usize).saturating_sub(used);
     // ADR-020: when opted in, a valid `/slots` observation acts only as a
     // conservative ceiling — it can reduce free capacity, never increase it.
-    // Missing/malformed observations (or the flag off) leave `quota` intact,
-    // so "missing never penalises" still holds.
+    // Missing/malformed/empty observations (or the flag off) leave `quota`
+    // intact, so "missing never penalises" still holds (ADR-022: an empty
+    // array counts as missing).
     match observed_free(inp, b) {
         Some(observed) => quota.min(observed),
         None => quota,
@@ -578,6 +579,28 @@ mod tests {
         match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
             PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
             other => panic!("missing observation must not penalise, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_slots_array_falls_back_to_quota() {
+        // ADR-022: an observation whose body was an empty array (Strata's
+        // lazy mode: engine not loaded, `/slots` = []) carries counts:
+        // None — the quota stays intact so the first request can still
+        // trigger the lazy load instead of deadlocking at zero capacity.
+        let mut b = backend("b1", 0, 2);
+        b.use_slots_for_capacity = true;
+        let bs = vec![b];
+        let mut st = states_with(&[("b1", NodeHealth::Healthy)]);
+        st.get_mut("b1").unwrap().slots = Some(SlotsObservation {
+            text: "[]".into(),
+            counts: None,
+        });
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("empty /slots must not zero capacity, got {other:?}"),
         }
     }
 

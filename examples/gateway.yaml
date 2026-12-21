@@ -46,8 +46,9 @@ backends:
     metrics_path: "/metrics"
     # ADR-020 (opt-in): let this backend's `/slots` observation cap dispatch
     # at the downstream's real free-slot count — useful when the backend is
-    # another gateway in a chain. Can only REDUCE capacity, never increase
-    # it; missing/malformed `/slots` falls back to max_parallel - reservations.
+    # another gateway in a chain, or a Strata node. Can only REDUCE capacity,
+    # never increase it; missing/malformed/empty `/slots` (ADR-022: an empty
+    # array = engine not loaded yet) falls back to max_parallel - reservations.
     use_slots_for_capacity: false
     # ADR-021 (opt-out): multimodal capability declaration. Unset or `true`
     # = no restriction (image requests may route here); `false` marks a

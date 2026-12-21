@@ -48,7 +48,8 @@ pub struct SlotCounts {
 
 /// `/slots` observation: bounded raw JSON text (for display) plus the parsed
 /// slot counts used for capacity clamping (ADR-020). `counts` is `None` when
-/// the body was not a valid llama.cpp `/slots` array.
+/// the body was not a valid llama.cpp `/slots` array or was empty (ADR-022:
+/// an empty array reports no capacity data).
 #[derive(Debug, Clone)]
 pub struct SlotsObservation {
     pub text: String,
@@ -346,13 +347,22 @@ async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state
     }
 }
 
-/// Tolerant `/slots` parser (ADR-020): extract `(total, busy)` from a
-/// llama.cpp `/slots` JSON array. Returns `None` for anything that is not a
-/// JSON array of objects (malformed body, error page, non-array) — callers
-/// then fall back to reservation-only capacity and never mark the node down.
+/// Tolerant `/slots` parser (ADR-020, ADR-022): extract `(total, busy)` from
+/// a llama.cpp `/slots` JSON array. Returns `None` for anything that is not
+/// a **non-empty** JSON array of objects (malformed body, error page,
+/// non-array — or an empty array: ADR-022 treats `[]` as "no slots yet",
+/// e.g. Strata's lazy mode with the engine unloaded, not "zero capacity") —
+/// callers then fall back to reservation-only capacity and never mark the
+/// node down.
 fn parse_slot_counts(text: &str) -> Option<SlotCounts> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let slots = value.as_array()?;
+    if slots.is_empty() {
+        // ADR-022: empty = no observation. Zeroing capacity here would
+        // deadlock lazy backends: no request is dispatched, the engine
+        // never loads, and `/slots` stays empty forever.
+        return None;
+    }
     let mut busy = 0;
     for slot in slots {
         if !slot.is_object() {
@@ -635,11 +645,9 @@ mod tests {
             Some(SlotCounts { total: 2, busy: 1 })
         );
 
-        // Empty array is valid: zero slots, zero busy.
-        assert_eq!(
-            parse_slot_counts("[]"),
-            Some(SlotCounts { total: 0, busy: 0 })
-        );
+        // ADR-022: an empty array means "no slots yet" (lazy engine), not
+        // zero capacity: no observation, fall back to the quota.
+        assert_eq!(parse_slot_counts("[]"), None);
 
         // Missing or non-boolean is_processing counts as free; still parses.
         let text = r#"[{"id":0},{"id":1,"is_processing":"yes"},{"id":2,"is_processing":true}]"#;

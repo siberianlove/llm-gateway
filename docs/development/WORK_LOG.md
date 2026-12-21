@@ -590,3 +590,39 @@ embedded checksums instead.
 **Next action:** none — v0.3.0 is live. Candidate next work: the deferred
 context-window routing idea (needs user go-ahead) or GPG signing if the
 user changes their mind.
+
+## Session 16 — ADR-022: empty `/slots` = no observation (2026-12-21)
+
+**Goal:** assess whether this gateway can run in front of Strata (Niko1221/
+Strata, a local inference server with a llama.cpp-shaped API) and fix the
+one real incompatibility found.
+
+**Research (both sides' sources):** Strata's `terminal/serve/server.py`,
+`docs/AI_REFERENCE.md`, `docs/DETAILS.md` vs the gateway contract:
+`POST /v1/chat/completions` (SSE + `[DONE]` + keep-alive comments +
+`stream_options.include_usage`), `POST /v1/responses` / `/v1/messages` /
+`/v1/images/generations`, `GET /health` (always 200; `loaded` field in
+the body), `GET /props` (llama.cpp shape), `GET /slots` (llama.cpp shape
+with `is_processing`; **empty array while the engine is not loaded**),
+`GET /metrics/prometheus` (llama-server metric names), bearer API key,
+default `127.0.0.1:8080`, per-key limits. Everything matches; the single
+trap: lazy mode + `use_slots_for_capacity: true` → `[]` parsed as
+total=0 → zero capacity → no request ever dispatched → engine never loads
+→ deadlock.
+
+**Decision (ADR-022):** an empty `/slots` array parses as no observation
+(`None`) — identical to missing/malformed: capacity falls back to
+`max_parallel − reservations`, health untouched, raw `[]` still shown.
+The ADR-020 ceiling-only invariant is preserved.
+
+**Changes:** `src/monitor.rs` (`parse_slot_counts` empty → `None` + doc
+comments), `src/scheduler/policy.rs` (`free_slots` comment + test
+`empty_slots_array_falls_back_to_quota`), `examples/gateway.yaml`
+(comment), checkpoint docs.
+
+**Verification:** `cargo fmt` = 0; `cargo clippy --all-targets --
+-D warnings` = 0; `cargo test` → **132 passed, 0 failed** (+1 new;
+`parse_slot_counts_tolerant` updated: `[]` → `None`). Grep for corrupted
+`authorization` tokens clean.
+
+**Next action:** release v0.3.1 (patch) with this fix.
