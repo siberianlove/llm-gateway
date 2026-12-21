@@ -53,6 +53,11 @@ pub enum GatewayError {
     },
     /// Requested model id (profile/alias) does not exist or is not routable.
     ModelNotFound { model: String },
+    /// ADR-021: the request carries image content parts but the profile has
+    /// no backend that can serve them (every target is declared
+    /// `multimodal: false`). Rejected at submit — modality never changes
+    /// while queued.
+    VisionUnsupported { profile: String },
     /// Global queue is full; retryable.
     QueueFull { retry_after_secs: u64 },
     /// Too many pending requests for one session (`max_per_session_pending`);
@@ -97,6 +102,14 @@ impl GatewayError {
             )
             .with_param("model")
             .with_code("model_not_found"),
+            GatewayError::VisionUnsupported { profile } => ApiError::new(
+                format!(
+                    "The request contains image content, but no backend of profile '{profile}' supports multimodal input (all targets are declared `multimodal: false`)"
+                ),
+                "invalid_request_error",
+            )
+            .with_param("messages")
+            .with_code("vision_not_supported"),
             GatewayError::QueueFull { .. } => ApiError::new(
                 "The gateway queue is full; please retry later",
                 "server_error",

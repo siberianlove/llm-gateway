@@ -244,6 +244,7 @@ mod tests {
             body: Arc::new(serde_json::json!({})),
             priority,
             avoid: Vec::new(),
+            requires_vision: false,
             reply: None,
         })
     }

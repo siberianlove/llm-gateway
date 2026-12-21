@@ -49,6 +49,11 @@ backends:
     # another gateway in a chain. Can only REDUCE capacity, never increase
     # it; missing/malformed `/slots` falls back to max_parallel - reservations.
     use_slots_for_capacity: false
+    # ADR-021 (opt-out): multimodal capability declaration. Unset or `true`
+    # = no restriction (image requests may route here); `false` marks a
+    # text-only backend — image requests never go there. Capability is
+    # operator-declared: no llama.cpp endpoint exposes it.
+    # multimodal: false
     # Optional upstream auth (sent verbatim as `Authorization` on health,
     # slots, metrics, and chat requests). Prefer `authorization_env` so the
     # secret stays out of this file; a YAML literal wins when both are set.

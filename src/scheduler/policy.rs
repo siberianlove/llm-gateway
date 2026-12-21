@@ -89,6 +89,9 @@ pub struct PolicyInput<'a> {
     /// Backends this request must not be routed to (ADR-009: connection-level
     /// failures are retried on a *different* backend).
     pub avoid: &'a [BackendId],
+    /// ADR-021: the request carries image content. Backends explicitly marked
+    /// `multimodal: false` are not eligible; unset capability = no restriction.
+    pub requires_vision: bool,
 }
 
 #[derive(Debug)]
@@ -122,6 +125,10 @@ pub fn eligible<'a>(inp: &PolicyInput<'a>) -> Vec<&'a BackendConfig> {
                 .max_rank
                 .is_none_or(|floor| b.quality_rank <= floor)
         })
+        // ADR-021: image requests skip backends explicitly marked text-only.
+        // Unset (`None`) or `Some(true)` = no restriction ("missing never
+        // penalises").
+        .filter(|b| !(inp.requires_vision && b.multimodal == Some(false)))
         .collect()
 }
 
@@ -404,6 +411,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            multimodal: None,
             authorization: None,
         }
     }
@@ -468,7 +476,31 @@ mod tests {
             affinity,
             queued_since,
             avoid: &[],
+            requires_vision: false,
         }
+    }
+
+    /// Same as [`input`] but for a request carrying image content (ADR-021).
+    fn input_vision<'a>(
+        now: Instant,
+        backends: &'a [BackendConfig],
+        prof: &'a ProfileConfig,
+        states: &'a HashMap<String, NodeState>,
+        reservations: &'a HashMap<BackendId, usize>,
+        affinity: Option<&'a BackendId>,
+        queued_since: Option<Instant>,
+    ) -> PolicyInput<'a> {
+        let mut inp = input(
+            now,
+            backends,
+            prof,
+            states,
+            reservations,
+            affinity,
+            queued_since,
+        );
+        inp.requires_vision = true;
+        inp
     }
 
     const T0: Duration = Duration::from_secs(1_000_000);
@@ -546,6 +578,108 @@ mod tests {
         match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
             PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
             other => panic!("missing observation must not penalise, got {other:?}"),
+        }
+    }
+
+    // ---- ADR-021: multimodal eligibility ----
+
+    /// Backend with an explicit multimodal capability declaration.
+    fn backend_mm(
+        id: &str,
+        rank: u32,
+        max_parallel: u32,
+        multimodal: Option<bool>,
+    ) -> BackendConfig {
+        let mut b = backend(id, rank, max_parallel);
+        b.multimodal = multimodal;
+        b
+    }
+
+    #[test]
+    fn vision_request_skips_text_only_backend() {
+        // b1 is the better rank but text-only; the image request must fall
+        // through to the capable b2 instead of being dropped. b2 becomes
+        // the best *eligible* rank, so quality selects it directly.
+        let bs = vec![backend_mm("b1", 0, 1, Some(false)), backend("b2", 1, 1)];
+        let st = states_with(&[("b1", NodeHealth::Healthy), ("b2", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1", "b2"], Strategy::Quality);
+        match decide(&input_vision(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => {
+                assert_eq!(d.backend_id, "b2");
+            }
+            other => panic!("vision request must use the capable backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unspecified_multimodal_is_not_restricted() {
+        // User caveat: an unset capability never restricts routing — an
+        // image request still goes to a backend with no `multimodal` key.
+        let bs = vec![backend("b1", 0, 1)]; // multimodal: None
+        let st = states_with(&[("b1", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Quality);
+        match decide(&input_vision(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("unset capability must not restrict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_true_multimodal_backend_receives_vision_requests() {
+        let bs = vec![backend_mm("b1", 0, 1, Some(true))];
+        let st = states_with(&[("b1", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Quality);
+        match decide(&input_vision(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("Some(true) must behave like unset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_requests_reach_text_only_backend() {
+        // The restriction is one-directional: `multimodal: false` only
+        // excludes image requests.
+        let bs = vec![backend_mm("b1", 0, 1, Some(false))];
+        let st = states_with(&[("b1", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Quality);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("text-only backend must serve text requests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vision_request_without_capable_backend_is_not_dispatchable() {
+        // All targets text-only: nothing eligible (has_eligible agrees, so
+        // the queue reports NoEligibleBackend rather than NoCapacity).
+        let bs = vec![
+            backend_mm("b1", 0, 1, Some(false)),
+            backend_mm("b2", 1, 1, Some(false)),
+        ];
+        let st = states_with(&[("b1", NodeHealth::Healthy), ("b2", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1", "b2"], Strategy::Quality);
+        let inp = input_vision(at(0), &bs, &p, &st, &r, None, None);
+        assert!(matches!(decide(&inp), PolicyOutcome::NothingDispatchable));
+        assert!(!has_eligible(&inp));
+    }
+
+    #[test]
+    fn vision_request_spills_off_text_only_affinity_node() {
+        // Affinity points at the text-only b1; the image request must go to
+        // the capable b2 (affinity is a hint, never a pin).
+        let bs = vec![backend_mm("b1", 0, 1, Some(false)), backend("b2", 1, 1)];
+        let st = states_with(&[("b1", NodeHealth::Healthy), ("b2", NodeHealth::Healthy)]);
+        let r = res(&[]);
+        let p = profile(&["b1", "b2"], Strategy::Balanced);
+        let aff = "b1".to_string();
+        match decide(&input_vision(at(0), &bs, &p, &st, &r, Some(&aff), None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b2"),
+            other => panic!("affinity must not pin a text-only backend, got {other:?}"),
         }
     }
 

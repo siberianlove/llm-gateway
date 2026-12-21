@@ -453,3 +453,52 @@ ADR-020); full atomicity would need a try-reserve endpoint downstream.
 `context_window` + prompt-size estimate + eligibility filter) was presented
 after the release and deferred by the user — recorded under "Deferred ideas"
 in `PROJECT_STATE.md`. No code written.
+
+---
+
+## Session 13 — ADR-021: multimodal capability routing (2026-12-21)
+
+**Goal:** route image-containing requests away from backends that cannot
+serve them. User-approved design with the caveat: an unset `multimodal`
+flag must impose **no restriction** (`None` = capable, only `Some(false)`
+restricts).
+
+**Changes:**
+- `src/config.rs` — `multimodal: Option<bool>` on `RawBackend`/`BackendConfig`
+  (+ resolution in `validate()`); operator-declared, never inferred (no
+  llama.cpp endpoint exposes it — `/props` checked).
+- `src/types.rs` — `QueuedRequest.requires_vision: bool`.
+- `src/api/chat.rs` — pure structural scan `requires_vision(&Value)`
+  (image_url / non-text content parts; images never downloaded — no SSRF
+  surface); `profile_has_vision_backend` check at submit → HTTP 400
+  `vision_not_supported` when no capable target (rejected before queueing —
+  modality does not change while waiting); `build_request` scans the body so
+  every submit path (incl. connect-failure retry) carries the flag.
+- `src/scheduler/policy.rs` — `PolicyInput.requires_vision` + one filter in
+  `eligible()`: `requires_vision && multimodal == Some(false)` → ineligible
+  (all three strategies + affinity for free; one-directional).
+- `src/scheduler/mod.rs` — `requires_vision` threaded through
+  `select_backend`/`wait_reason` from the queued request.
+- `src/error.rs` + `src/api/errors.rs` — `GatewayError::VisionUnsupported`
+  → 400 `invalid_request_error` / `vision_not_supported`.
+- `examples/gateway.yaml` — commented `multimodal` sample (ADR-021).
+- Docs: ADR-021 in `DECISIONS.md`, TEST_MATRIX rows, ACCEPTANCE A-27.
+
+**Verification:** `cargo fmt` OK; `cargo clippy --all-targets -- -D warnings`
+0 warnings; `cargo test` → **131 passed, 0 failed** (121 before; +10 new:
+6 policy, 3 chat endpoint/scan, 1 config). New tests include the user
+caveat directly: `unspecified_multimodal_is_not_restricted`,
+`explicit_true_multimodal_backend_receives_vision_requests`,
+`vision_request_spills_off_text_only_affinity_node`,
+`vision_request_without_capable_backend_returns_400`,
+`vision_request_reaches_unrestricted_backend`.
+
+**Notes:** one test expectation corrected during the run — a vision request
+falling past a text-only best rank yields reason `BestRankedFree` (b2 is the
+best *eligible* rank), not `QualityFallback`.
+
+**Known limitation:** capability is declarative — operators must mark
+text-only nodes `multimodal: false`; the gateway never guesses (a misdeclared
+`true` on a text-only node fails at the upstream, by design).
+
+**Next action:** commit the ADR-021 slice.

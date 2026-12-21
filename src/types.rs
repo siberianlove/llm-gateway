@@ -64,6 +64,10 @@ pub struct QueuedRequest {
     /// Hard deadline (queue wait / total request timeout), absolute instant.
     pub deadline: Instant,
     pub stream: bool,
+    /// ADR-021: the request carries image content parts. Dispatch only to
+    /// backends not explicitly marked `multimodal: false` (unset capability
+    /// = no restriction, "missing never penalises").
+    pub requires_vision: bool,
     /// Client body JSON (model field already resolved; kept as-is for the
     /// backend client, which rewrites `model` upstream per ADR-010).
     pub body: std::sync::Arc<Value>,

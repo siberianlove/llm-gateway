@@ -130,6 +130,18 @@ pub async fn chat_completions(
         Some(_) => return invalid_request("`stream` must be a boolean", Some("stream")),
     };
 
+    // ADR-021: image requests need a backend that can serve them. Modality
+    // never changes while queued, so a request with nowhere to go is
+    // rejected immediately instead of waiting in the queue (precedent:
+    // queue-full 429 — bounded, deterministic rejection beats silent delay).
+    let vision = requires_vision(&parsed);
+    if vision && !profile_has_vision_backend(&state.config.backends, &profile) {
+        return ApiErrorResponse::from_error(&GatewayError::VisionUnsupported {
+            profile: profile.id.clone(),
+        })
+        .into_response();
+    }
+
     // Session key (ADR-006): None => no affinity, no serialization.
     let mut header_pairs: Vec<(String, String)> = Vec::new();
     for (k, v) in headers.iter() {
@@ -325,6 +337,44 @@ pub async fn chat_completions(
 // helpers
 // ---------------------------------------------------------------------------
 
+/// ADR-021: does this request carry image (non-text) content parts?
+///
+/// Pure structural scan of the already-parsed body: images are never
+/// downloaded or validated — the gateway proxies bytes, it never fetches
+/// URLs (no SSRF surface). A content part whose `type` is present and not
+/// `"text"` (e.g. `image_url`), or one carrying an `image_url` field, marks
+/// the request as requiring a multimodal backend. String content is pure
+/// text.
+fn requires_vision(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+            return false; // string content is pure text
+        };
+        parts.iter().any(|part| {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != "text")
+                || part.get("image_url").is_some()
+        })
+    })
+}
+
+/// ADR-021: does the profile have at least one enabled backend that can
+/// serve image requests? Unset (`None`) capability counts as capable —
+/// only an explicit `multimodal: false` restricts (user caveat: "не
+/// указан — не ограничивать").
+fn profile_has_vision_backend(
+    backends: &[crate::config::BackendConfig],
+    profile: &crate::config::ProfileConfig,
+) -> bool {
+    backends
+        .iter()
+        .any(|b| profile.targets.contains(&b.id) && b.enabled && b.multimodal != Some(false))
+}
+
 fn build_request(
     state: &AppState,
     id: RequestId,
@@ -334,6 +384,9 @@ fn build_request(
     stream: bool,
     avoid: Vec<String>,
 ) -> Box<QueuedRequest> {
+    // ADR-021: scan the body once here so every submit path (including the
+    // connect-failure retry) carries the same capability flag.
+    let requires_vision = requires_vision(&body);
     Box::new(QueuedRequest {
         id,
         profile: profile.id.clone(),
@@ -344,6 +397,7 @@ fn build_request(
         body: Arc::new(body),
         priority: profile.queue_priority,
         avoid,
+        requires_vision,
         reply: None,
     })
 }
@@ -629,6 +683,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            multimodal: None,
             authorization: None,
         }
     }
@@ -735,6 +790,94 @@ mod tests {
             "stream": stream
         })
         .to_string()
+    }
+
+    /// ADR-021: structural vision scan (pure helper, no HTTP involved).
+    #[test]
+    fn requires_vision_scan_detects_image_parts() {
+        // String content is pure text.
+        let text = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(!requires_vision(&text));
+
+        // Mixed parts with an image_url part are vision.
+        let image = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "http://x/img.png"}}
+        ]}]});
+        assert!(requires_vision(&image));
+
+        // image_url part without an explicit type is still an image.
+        let typeless = json!({"messages": [{"role": "user", "content": [
+            {"image_url": {"url": "http://x/img.png"}}
+        ]}]});
+        assert!(requires_vision(&typeless));
+
+        // Multi-turn: vision in any message counts.
+        let multi = json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}
+        ]});
+        assert!(requires_vision(&multi));
+    }
+
+    /// ADR-021: an image request with no capable backend is rejected at
+    /// submit with 400 — it must not sit in the queue.
+    #[tokio::test]
+    async fn vision_request_without_capable_backend_returns_400() {
+        let up = spawn_mock(echo_app()).await;
+        let mut b1 = backend_cfg("b1", format!("http://{up}"), 1, 0);
+        b1.multimodal = Some(false); // text-only
+        let cfg = config_with(
+            vec![b1],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "p1",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "http://x/i.png"}}
+                ]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "vision_not_supported");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        token.cancel();
+    }
+
+    /// ADR-021 user caveat: unset capability = no restriction — an image
+    /// request still routes to a backend without the `multimodal` key.
+    #[tokio::test]
+    async fn vision_request_reaches_unrestricted_backend() {
+        let up = spawn_mock(echo_app()).await;
+        // b1 has multimodal: None (unset).
+        let cfg = config_with(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 0)],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "p1",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/i.png"}}
+                ]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        token.cancel();
     }
 
     #[tokio::test]

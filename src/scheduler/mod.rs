@@ -107,6 +107,7 @@ fn select_backend(
     now: Instant,
     queued_since: Option<Instant>,
     avoid: &[BackendId],
+    requires_vision: bool,
 ) -> Option<PolicyDecision> {
     let aff = session.and_then(|s| affinity.get(s, now).cloned());
     let input = policy::PolicyInput {
@@ -118,6 +119,7 @@ fn select_backend(
         affinity: aff.as_ref(),
         queued_since,
         avoid,
+        requires_vision,
     };
     match policy::decide(&input) {
         policy::PolicyOutcome::Selected(d) => Some(d),
@@ -198,6 +200,7 @@ impl Scheduler {
             Instant::now(),
             Some(req.submitted_at),
             &req.avoid,
+            req.requires_vision,
         )?;
         debug!(
             request_id = req.id,
@@ -259,6 +262,7 @@ impl Scheduler {
             affinity: aff.as_ref(),
             queued_since: Some(req.submitted_at),
             avoid: &req.avoid,
+            requires_vision: req.requires_vision,
         };
         match policy::decide(&input) {
             // Defensive: decide said dispatchable but the caller queued it.
@@ -482,6 +486,7 @@ impl Scheduler {
                         now,
                         Some(req.submitted_at),
                         &req.avoid,
+                        req.requires_vision,
                     )?;
                     debug!(
                         request_id = req.id,
@@ -714,6 +719,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            multimodal: None,
             authorization: None,
         }
     }
@@ -793,6 +799,7 @@ mod tests {
             body: Arc::new(serde_json::json!({"model": profile})),
             priority: 0,
             avoid: Vec::new(),
+            requires_vision: false,
             reply: None,
         })
     }

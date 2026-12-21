@@ -454,6 +454,7 @@ mod tests {
             slots_path: Some("/slots".into()),
             metrics_path: Some("/metrics".into()),
             use_slots_for_capacity: false,
+            multimodal: None,
             authorization: None,
         }
     }

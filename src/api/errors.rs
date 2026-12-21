@@ -21,6 +21,7 @@ impl ApiErrorResponse {
         let (status, retry_after) = match e {
             GatewayError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, None),
             GatewayError::ModelNotFound { .. } => (StatusCode::NOT_FOUND, None),
+            GatewayError::VisionUnsupported { .. } => (StatusCode::BAD_REQUEST, None),
             GatewayError::QueueFull { retry_after_secs } => {
                 (StatusCode::TOO_MANY_REQUESTS, Some(*retry_after_secs))
             }
@@ -111,6 +112,13 @@ mod tests {
             (
                 GatewayError::ModelNotFound { model: "m".into() },
                 StatusCode::NOT_FOUND,
+                None,
+            ),
+            (
+                GatewayError::VisionUnsupported {
+                    profile: "p".into(),
+                },
+                StatusCode::BAD_REQUEST,
                 None,
             ),
             (

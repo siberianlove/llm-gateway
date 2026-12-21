@@ -77,6 +77,7 @@ mod tests {
                 slots_path: None,
                 metrics_path: None,
                 use_slots_for_capacity: false,
+                multimodal: None,
                 authorization: None,
             }],
             profiles: vec![ProfileConfig {

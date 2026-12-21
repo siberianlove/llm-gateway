@@ -191,6 +191,14 @@ pub struct RawBackend {
     /// increase it); reservations remain the source of truth. Default off.
     #[serde(default)]
     pub use_slots_for_capacity: bool,
+    /// ADR-021: multimodal capability declaration. `None` (unset) = no
+    /// restriction — image requests may route here. `Some(false)` marks a
+    /// text-only backend: image requests are never routed to it. `Some(true)`
+    /// is an explicit declaration (same effect as unset). Capability is
+    /// operator-declared, never inferred: no standard llama.cpp endpoint
+    /// exposes it (skill requirement 3, applied to modality).
+    #[serde(default)]
+    pub multimodal: Option<bool>,
     /// Verbatim `Authorization` header value sent to this backend (ADR-019).
     /// A literal is supported for convenience; prefer `authorization_env`
     /// so the secret stays out of the YAML file.
@@ -323,6 +331,8 @@ pub struct BackendConfig {
     pub metrics_path: Option<String>,
     /// ADR-020: `/slots` capacity-ceiling opt-in (default off). See RawBackend.
     pub use_slots_for_capacity: bool,
+    /// ADR-021: multimodal capability (`None` = unrestricted). See RawBackend.
+    pub multimodal: Option<bool>,
     /// Resolved verbatim `Authorization` header value (ADR-019): YAML literal
     /// or the `authorization_env` environment variable. Never logged, never
     /// rendered by `/admin/config` (only a boolean flag is exposed there).
@@ -519,6 +529,7 @@ impl RawConfig {
                 slots_path: rb.slots_path.clone(),
                 metrics_path: rb.metrics_path.clone(),
                 use_slots_for_capacity: rb.use_slots_for_capacity,
+                multimodal: rb.multimodal,
                 authorization,
             });
         }
@@ -761,6 +772,26 @@ profiles:
 "#;
         let cfg = parse(y).expect("flag must parse");
         assert!(cfg.backends[0].use_slots_for_capacity);
+    }
+
+    #[test]
+    fn multimodal_defaults_unset_and_explicit_values_parse() {
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert_eq!(
+            cfg.backends[0].multimodal, None,
+            "unset capability must mean 'no restriction' (ADR-021)"
+        );
+
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, multimodal: false}
+  - {id: n2, endpoint: "http://127.0.0.1:9002", quality_rank: 1, multimodal: true}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1, n2]}
+"#;
+        let cfg = parse(y).expect("multimodal must parse");
+        assert_eq!(cfg.backends[0].multimodal, Some(false));
+        assert_eq!(cfg.backends[1].multimodal, Some(true));
     }
 
     #[test]
