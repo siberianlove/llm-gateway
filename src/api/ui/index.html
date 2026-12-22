@@ -289,17 +289,27 @@ async function refresh() {
   }
 }
 
-// Tab switching.
+// Tab switching — the active tab is mirrored into the URL hash (#nodes,
+// #queue, ...) so a reload (or a shared link) reopens the same tab.
+const VIEWS = ["overview", "nodes", "queue", "activity", "profiles"];
+function showView(view, syncHash) {
+  if (!VIEWS.includes(view)) view = "overview"; // unknown/empty hash -> default
+  document.querySelectorAll("nav button").forEach(
+    (x) => x.classList.toggle("active", x.dataset.view === view)
+  );
+  document.querySelectorAll(".view").forEach((x) => x.classList.remove("active"));
+  $("view-" + view).classList.add("active");
+  if (view === "profiles") renderProfiles();
+  if (syncHash && location.hash !== "#" + view) {
+    history.replaceState(null, "", "#" + view);
+  }
+}
 document.querySelectorAll("nav button").forEach((b) => {
-  b.onclick = () => {
-    document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
-    document.querySelectorAll(".view").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    $("view-" + b.dataset.view).classList.add("active");
-    if (b.dataset.view === "profiles") renderProfiles();
-  };
+  b.onclick = () => showView(b.dataset.view, true);
 });
+window.addEventListener("hashchange", () => showView(location.hash.slice(1), false));
 
+showView(location.hash.slice(1), false);
 refresh();
 setInterval(refresh, 2000);
 </script>
