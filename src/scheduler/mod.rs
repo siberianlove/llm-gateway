@@ -60,6 +60,12 @@ pub enum SchedulerCommand {
     /// assigned requests the reservation is released when the caller later
     /// reports completion (the upstream call is aborted by the caller).
     Cancel { id: RequestId },
+    /// ADR-024: the caller's pre-dispatch occupancy check found the assigned
+    /// backend busy. Releases the reservation without a terminal report (no
+    /// activity entry, no affinity update — the request is not failed); the
+    /// caller resubmits it avoiding that backend. Duplicate/unknown ids are
+    /// ignored (exactly-once release, same contract as `Complete`).
+    Yield { id: RequestId },
     /// Consistent read-only snapshot for dashboard/admin.
     Snapshot(oneshot::Sender<Snapshot>),
     /// Begin draining: stop accepting, cancel the queued backlog.
@@ -398,6 +404,30 @@ impl Scheduler {
         self.dispatch_pass().await;
     }
 
+    /// ADR-024: release an assignment without marking the request terminal.
+    /// The caller's pre-dispatch occupancy check found the backend busy with
+    /// work that is not this gateway's; the request will be resubmitted
+    /// avoiding that backend. No activity entry (the request did not fail),
+    /// no affinity update. The freed capacity may serve waiters.
+    async fn handle_yield(&mut self, id: RequestId) {
+        // Exactly-once release: unknown id => already terminal/yielded.
+        let Some(info) = self.release(id) else {
+            debug!(
+                request_id = id,
+                "yield for unknown/already-terminal request"
+            );
+            return;
+        };
+        self.cancel_requested.remove(&id);
+        debug!(
+            request_id = id,
+            backend = %info.backend,
+            "assignment yielded by pre-dispatch slot check"
+        );
+        // Wake the queue: the released reservation may serve waiters.
+        self.dispatch_pass().await;
+    }
+
     fn handle_cancel(&mut self, id: RequestId) {
         if let Some(mut entry) = self.queue.remove(id) {
             if let Some(tx) = entry.req.reply.take() {
@@ -602,6 +632,14 @@ impl SchedulerHandle {
         let _ = self.tx.send(SchedulerCommand::Cancel { id });
     }
 
+    /// ADR-024: release an assignment without a terminal report — the
+    /// pre-dispatch occupancy check found the backend busy and the caller
+    /// will resubmit the request avoiding it. Exactly-once; unknown ids are
+    /// ignored.
+    pub fn yield_assignment(&self, id: RequestId) {
+        let _ = self.tx.send(SchedulerCommand::Yield { id });
+    }
+
     /// Consistent read-only snapshot. Returns an empty snapshot if the
     /// actor is gone (shutdown).
     pub async fn snapshot(&self) -> Snapshot {
@@ -640,6 +678,7 @@ pub fn spawn(
                             sched.handle_complete(id, completion).await;
                         }
                         Some(SchedulerCommand::Cancel { id }) => sched.handle_cancel(id),
+                        Some(SchedulerCommand::Yield { id }) => sched.handle_yield(id).await,
                         Some(SchedulerCommand::Snapshot(tx)) => {
                             let mut snap = sched.snapshot();
                             let monitor = sched.states.snapshot().await;
@@ -735,6 +774,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            check_slots_before_dispatch: false,
             multimodal: None,
         }
     }
@@ -1358,6 +1398,51 @@ mod tests {
         let snap = h.snapshot().await;
         let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
         assert_eq!(b1.active_base_url, None);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// ADR-024: Yield releases the reservation exactly once, writes no
+    /// activity entry (the request is not terminal), and the freed capacity
+    /// serves the next submission. Duplicate/unknown yields are no-ops.
+    #[tokio::test]
+    async fn yield_releases_without_activity() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        assert_eq!(h.snapshot().await.backends[0].active, 1);
+
+        h.yield_assignment(1);
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active, 0, "yield must release the reservation");
+        assert_eq!(snap.backends[0].active, 0);
+        assert!(
+            snap.recent.is_empty(),
+            "yield must not write an activity entry"
+        );
+
+        // Duplicate yield is a no-op (exactly-once contract).
+        h.yield_assignment(1);
+        // Yielding an unknown id is harmless.
+        h.yield_assignment(999);
+
+        // Capacity is usable again: a fresh submission assigns.
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx2).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
         h.shutdown();
         sd.cancel();
         let _ = join.await;

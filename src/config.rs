@@ -219,6 +219,18 @@ pub struct RawBackend {
     /// increase it); reservations remain the source of truth. Default off.
     #[serde(default)]
     pub use_slots_for_capacity: bool,
+    /// ADR-024: opt-in pre-dispatch occupancy check. When true, the gateway
+    /// re-reads this backend's `/slots` immediately before sending a request
+    /// to it; a backend busy with work that is not the gateway's own is not
+    /// used — the assignment is yielded and the request re-queued avoiding
+    /// this backend. Closes the `probe_interval_secs` staleness window at
+    /// dispatch time. Fail-open: any check failure dispatches as usual.
+    /// Requires `slots_path` and `use_slots_for_capacity` (the fresh
+    /// observation is fed back into the capacity policy, which is what
+    /// prevents yield/re-queue cycles when every backend is busy).
+    /// Default off.
+    #[serde(default)]
+    pub check_slots_before_dispatch: bool,
     /// ADR-021: multimodal capability declaration. `None` (unset) = no
     /// restriction — image requests may route here. `Some(false)` marks a
     /// text-only backend: image requests are never routed to it. `Some(true)`
@@ -371,6 +383,8 @@ pub struct BackendConfig {
     pub metrics_path: Option<String>,
     /// ADR-020: `/slots` capacity-ceiling opt-in (default off). See RawBackend.
     pub use_slots_for_capacity: bool,
+    /// ADR-024: pre-dispatch occupancy check opt-in (default off). See RawBackend.
+    pub check_slots_before_dispatch: bool,
     /// ADR-021: multimodal capability (`None` = unrestricted). See RawBackend.
     pub multimodal: Option<bool>,
 }
@@ -568,6 +582,23 @@ impl RawConfig {
                 }
             }
 
+            // ADR-024: the pre-dispatch occupancy check needs both the slot
+            // endpoint and the capacity policy that consumes the fed-back
+            // observation (without it, yields could cycle when every
+            // backend is busy).
+            if rb.check_slots_before_dispatch {
+                if rb.slots_path.is_none() {
+                    errors.push(format!(
+                        "{ctx}: check_slots_before_dispatch requires slots_path"
+                    ));
+                }
+                if !rb.use_slots_for_capacity {
+                    errors.push(format!(
+                        "{ctx}: check_slots_before_dispatch requires use_slots_for_capacity"
+                    ));
+                }
+            }
+
             let backend_model = rb
                 .backend_model
                 .clone()
@@ -639,6 +670,7 @@ impl RawConfig {
                 slots_path: rb.slots_path.clone(),
                 metrics_path: rb.metrics_path.clone(),
                 use_slots_for_capacity: rb.use_slots_for_capacity,
+                check_slots_before_dispatch: rb.check_slots_before_dispatch,
                 multimodal: rb.multimodal,
             });
         }
@@ -881,6 +913,42 @@ profiles:
 "#;
         let cfg = parse(y).expect("flag must parse");
         assert!(cfg.backends[0].use_slots_for_capacity);
+    }
+
+    /// ADR-024: the pre-dispatch occupancy check defaults off, parses on
+    /// opt-in, and requires `slots_path` + `use_slots_for_capacity`.
+    #[test]
+    fn check_slots_before_dispatch_defaults_off_and_validates_deps() {
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert!(
+            !cfg.backends[0].check_slots_before_dispatch,
+            "ADR-024 flag must default off"
+        );
+
+        // Opt-in without the capacity ceiling: rejected (the fed-back
+        // observation would have no consumer -> yield cycles).
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, check_slots_before_dispatch: true}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).expect_err("missing use_slots_for_capacity must fail");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("check_slots_before_dispatch"))
+        );
+
+        // Full opt-in with both dependencies: accepted.
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0,
+     use_slots_for_capacity: true, check_slots_before_dispatch: true}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("flag must parse with deps");
+        assert!(cfg.backends[0].check_slots_before_dispatch);
     }
 
     #[test]

@@ -415,6 +415,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            check_slots_before_dispatch: false,
             multimodal: None,
         }
     }

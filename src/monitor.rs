@@ -172,6 +172,17 @@ impl NodeStates {
             .and_then(|s| s.active_endpoint)
     }
 
+    /// ADR-024: feed a fresh `/slots` observation back from the pre-dispatch
+    /// occupancy check so the capacity policy sees a backend that is busy
+    /// right now without waiting for the next scheduled probe. Only the slot
+    /// observation changes; health, latency, and address state are untouched.
+    pub async fn update_slots(&self, id: &str, observation: SlotsObservation) {
+        let mut guard = self.inner.lock().await;
+        if let Some(state) = guard.get_mut(id) {
+            state.slots = Some(observation);
+        }
+    }
+
     /// Test hook: force a health state without running the monitor loop
     /// (used by scheduler tests to simulate node recovery/failure).
     #[cfg(test)]
@@ -482,6 +493,37 @@ async fn observe_optional(
     }
 }
 
+/// ADR-024: a fresh `/slots` read for the pre-dispatch occupancy check
+/// (chat.rs). Same URL/auth construction as the periodic observation, with
+/// a caller-supplied short timeout. Returns the parsed observation, or
+/// `None` on any failure (timeout, non-success status, malformed or empty
+/// body — ADR-022) — the caller fails open: missing data never penalises.
+pub(crate) async fn fetch_slot_counts(
+    http: &reqwest::Client,
+    backend: &BackendConfig,
+    endpoint: usize,
+    timeout: Duration,
+) -> Option<SlotsObservation> {
+    let path = backend.slots_path.as_ref()?;
+    let url = format!("{}{}", backend.base_url_at(endpoint), path);
+    let auth = backend.auth_at(endpoint);
+    let resp = tokio::time::timeout(timeout, get_authed(http, auth, &url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    // Parse the FULL body before truncation (same rule as observe_optional).
+    let counts = parse_slot_counts(&text);
+    let truncated: String = text.chars().take(2048).collect();
+    Some(SlotsObservation {
+        text: truncated,
+        counts,
+    })
+}
+
 /// Tolerant `/slots` parser (ADR-020, ADR-022): extract `(total, busy)` from
 /// a llama.cpp `/slots` JSON array. Returns `None` for anything that is not
 /// a **non-empty** JSON array of objects (malformed body, error page,
@@ -602,6 +644,7 @@ mod tests {
             slots_path: Some("/slots".into()),
             metrics_path: Some("/metrics".into()),
             use_slots_for_capacity: false,
+            check_slots_before_dispatch: false,
             multimodal: None,
         }
     }
@@ -1003,5 +1046,75 @@ mod tests {
             "observations must come from the active address (no /slots there)"
         );
         assert!(s.metrics.is_empty());
+    }
+
+    /// ADR-024: the pre-dispatch check's fresh read parses like the
+    /// periodic observation and fails open on missing/malformed data.
+    #[tokio::test]
+    async fn fetch_slot_counts_fresh_read_and_fail_open() {
+        let app = Router::new()
+            .route(
+                "/slots",
+                get(|| async { r#"[{"id":0,"is_processing":true}]"# }),
+            )
+            .route("/empty", get(|| async { "[]" }));
+        let addr = spawn_mock(app).await;
+        let mut backend = backend_with(addr.port(), "n1");
+        let http = reqwest::Client::new();
+        // Busy slot -> counts parsed.
+        let obs = fetch_slot_counts(&http, &backend, 0, Duration::from_secs(1))
+            .await
+            .expect("fresh read must succeed");
+        assert_eq!(obs.counts, Some(SlotCounts { total: 1, busy: 1 }));
+        // ADR-022: empty array = no observation.
+        backend.slots_path = Some("/empty".into());
+        let obs = fetch_slot_counts(&http, &backend, 0, Duration::from_secs(1))
+            .await
+            .expect("observation returned");
+        assert_eq!(obs.counts, None);
+        // 404 -> fail open.
+        backend.slots_path = Some("/missing".into());
+        assert!(
+            fetch_slot_counts(&http, &backend, 0, Duration::from_secs(1))
+                .await
+                .is_none()
+        );
+        // No slots_path configured -> no read at all.
+        backend.slots_path = None;
+        assert!(
+            fetch_slot_counts(&http, &backend, 0, Duration::from_secs(1))
+                .await
+                .is_none()
+        );
+    }
+
+    /// ADR-024: update_slots feeds the JIT observation into the policy view.
+    #[tokio::test]
+    async fn update_slots_feeds_observation() {
+        let states = NodeStates::new(&["n1".to_string()]);
+        states
+            .update_slots(
+                "n1",
+                SlotsObservation {
+                    text: r#"[{"id":0,"is_processing":true}]"#.into(),
+                    counts: Some(SlotCounts { total: 1, busy: 1 }),
+                },
+            )
+            .await;
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(
+            s.slots.unwrap().counts,
+            Some(SlotCounts { total: 1, busy: 1 })
+        );
+        // Unknown id is a no-op (no panic).
+        states
+            .update_slots(
+                "nope",
+                SlotsObservation {
+                    text: String::new(),
+                    counts: None,
+                },
+            )
+            .await;
     }
 }

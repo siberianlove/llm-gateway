@@ -702,3 +702,125 @@ check`; `grep -rn '\*\*\*' src/` is the quick canary.
 
 **Next action:** commit + push; patch release 0.3.2 on user go-ahead
 (same pipeline as v0.3.1).
+
+---
+
+## Session 18 — `use_slots_for_capacity` diagnosis + live stand restart (2026-12-22)
+
+**Task:** user reported the gateway keeps dispatching to a llama.cpp node
+that is already busy with another task ("`use_slots_for_capacity` как-будто
+не работает").
+
+**Findings (two independent root causes):**
+
+1. The live gateway (PID 96965, up since Monday) was a **v0.1.0-era binary**
+   (`/admin/status` → `version: "0.1.0"`). `use_slots_for_capacity` landed in
+   ADR-020 (v0.2.0) — the field does not exist in that binary at all, and
+   v0.1.0's `deny_unknown_fields` means the flag could not have been in the
+   loaded config either. Slots were probed but never influenced dispatch.
+2. Both LAN backends sit behind **llama-swap** (`:8180`), which does **not
+   proxy `/slots`** (404, confirmed live on pc90 and crbc; absent from
+   llama-swap's documented route table). Even on a current binary the probe
+   would 404 → no observation → quota fallback (ADR-022) → busy state
+   invisible.
+
+**Fix (no code change):**
+
+- llama-swap exposes `/upstream/<model_id>` — a passthrough to the real
+  llama-server. Verified: `:8180/upstream/qwen4-35b/slots` →
+  `[{"id":0,"n_ctx":262144,"speculative":false,"is_processing":false}]`.
+  The monitor builds probe URLs as `base + slots_path` (monitor.rs:438), so
+  `slots_path: "/upstream/<model_id>/slots"` works per backend.
+  `parse_slot_counts` already expects exactly this `is_processing` shape.
+- New config at `~/.config/llm-gateway/gateway-lan.yaml` (the old
+  scratch copy was lost): reconstructed from the live `/admin/config` dump,
+  with `use_slots_for_capacity: true` (default is **false**) and the
+  `/upstream` slots paths for pc90 (`qwen4-35b`) and crbc (`qwen4-35b-mtp`).
+  Chat traffic unchanged (normal llama-swap endpoint).
+- Caveat: a probe to `/upstream/<model>/slots` triggers llama-swap autoload
+  when the model is unloaded (observed live); with the short probe timeout
+  this degrades gracefully to quota fallback.
+
+**Verification (live):**
+
+- Restarted the stand: old PID killed (port freed in 1s), new gateway PID
+  6480, `version: 0.3.1`, both backends healthy, dry-run of the config
+  validated on :18099 first.
+- Smoke: one request via gateway → `completed` on pc90 (3.1s).
+- **Busy-slot test:** 1000-token generation started directly on pc90 →
+  slot `is_processing: true` (t+2s and t+14s, spanning a 10s probe cycle) →
+  gateway request dispatched to **crbc** (`activity: id=2 completed crbc`)
+  instead of the busy pc90. The ceiling works end-to-end.
+- Residual staleness: observations refresh every `probe_interval_secs`
+  (default 10), so a request arriving <10s after another task starts can
+  still land on the busy node (llama.cpp queues internally — degradation,
+  not a correctness bug). Lower `probe_interval_secs` for tighter freshness.
+
+**Next action:** none required; optional — patch release 0.3.2, and the
+deferred release of a `slots_path` observability field in `/admin/status`.
+
+## Session 19 — ADR-024: pre-dispatch occupancy check (2026-12-22)
+
+**Task (user):** close the staleness window of `/slots`-based dispatch — a
+request can land on a backend that became busy right after the last probe
+(≤ `probe_interval_secs` old). User chose the flag over the zero-code
+alternative (shorter `probe_interval_secs`): «Давай ADR-024, реализуй флаг».
+
+**Design (approved before implementation):**
+
+- Per-backend opt-in `check_slots_before_dispatch: bool` (default `false`;
+  per-backend scope follows ADR-021; validation requires `slots_path` +
+  `use_slots_for_capacity` — same observations, and the policy must consume
+  them for the anti-ping-pong feedback).
+- Check point: **not** the scheduler actor (single-owner actor doing HTTP
+  would block the whole gateway) but the request's own async context —
+  `api/chat.rs`, after assignment + reservation, immediately before the
+  upstream call, including after an ADR-009 retry.
+- Reservation-aware formula: the checked request holds a reservation but
+  hasn't reached the backend, so its own in-flight work accounts for
+  `active - 1` busy slots; defer when `busy >= active.max(1)`. At
+  `max_parallel: 1` this is exactly «any other processing → don't dispatch».
+- Busy → `SchedulerCommand::Yield { id }`: exactly-once release, **no
+  activity entry, no terminal state** (the request didn't fail — it goes
+  back to the queue), then resubmit with `avoid` (existing queue machinery,
+  `queue_wait_timeout` bounds waiting).
+- Anti ping-pong: the fresh observation is fed back via
+  `NodeStates::update_slots` before the yield — the ADR-020 policy sees the
+  backend occupied and doesn't re-select it before the next periodic probe;
+  bounded JIT reads, no hot loop when all backends are busy.
+- Fail-open everywhere (timeout 2s / non-2xx / malformed / `[]` / no
+  `slots_path` → dispatch as usual; ADR-019/022 invariants preserved).
+- Residual (documented): µs-scale TOCTOU between check and arrival at
+  llama.cpp; slot-**release** detection still lags ≤ `probe_interval_secs`.
+
+**Implementation:**
+
+- `config.rs`: `RawBackend`/`BackendConfig` field + validation (both deps
+  required) + conversion + test.
+- `monitor.rs`: `NodeStates::update_slots` (public feedback write) +
+  `fetch_slot_counts` (pub(crate) on-demand GET via the shared client,
+  same `parse_slot_counts`, fail-open) + 2 tests.
+- `backend.rs`: `BackendClient::slots_http()` accessor.
+- `scheduler/mod.rs`: `SchedulerCommand::Yield` + `handle_yield` (release
+  exactly-once, no activity/affinity/terminal, `dispatch_pass`) +
+  `SchedulerHandle::yield_assignment` + test.
+- `api/chat.rs`: `jit_check_busy` + hook between endpoint clamp and the
+  upstream call (feedback → yield → `resubmit_retry` → fresh endpoint →
+  `continue`); 4 integration tests (defer-to-alternate, fail-open on 404,
+  proceed-when-free, all-busy settles in queue with bounded reads).
+- 8 `BackendConfig` test literals extended (one missed by the first grep —
+  caught by `cargo check`: `api/ui.rs`).
+
+**Verification:**
+
+- `cargo fmt` OK; `cargo check --all-targets` 0 errors; `cargo clippy
+  --all-targets -- -D warnings` 0 warnings; `cargo test` → **151 passed,
+  0 failed** (143 + 8 new).
+- Docs: ADR-024 (DECISIONS.md), ACCEPTANCE A-30 PASS, TEST_MATRIX (+5
+  rows), PROJECT_STATE, `examples/gateway.yaml` (commented opt-in).
+- Live-stand verification (flag on `gateway-lan.yaml`, both nodes) is the
+  natural next step — pending user go-ahead.
+
+**Next action:** optional — live-stand check of the flag on the pc90/crbc
+stand (busy-slot scenario, expect JIT deferral to crbc), and the deferred
+0.3.2 patch release (now carrying ADR-023 + ADR-024).

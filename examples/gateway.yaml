@@ -60,6 +60,13 @@ backends:
     # never increase it; missing/malformed/empty `/slots` (ADR-022: an empty
     # array = engine not loaded yet) falls back to max_parallel - reservations.
     use_slots_for_capacity: false
+    # ADR-024 (opt-in): pre-dispatch occupancy check. Right before sending,
+    # re-read `/slots` and skip the backend if it is busy with work that is
+    # not this gateway's — the assignment is yielded and the request
+    # re-queues avoiding it. Closes the `probe_interval_secs` staleness
+    # window without shortening the probe interval. Requires `slots_path`
+    # and `use_slots_for_capacity`; fails open on any check error.
+    # check_slots_before_dispatch: true
     # ADR-021 (opt-out): multimodal capability declaration. Unset or `true`
     # = no restriction (image requests may route here); `false` marks a
     # text-only backend — image requests never go there. Capability is

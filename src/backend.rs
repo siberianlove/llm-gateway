@@ -58,6 +58,13 @@ impl BackendClient {
         Self { http }
     }
 
+    /// ADR-024: the shared client for auxiliary reads (the pre-dispatch
+    /// `/slots` re-read). Connect-timeout-only configuration matches the
+    /// main upstream client.
+    pub fn slots_http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Non-streaming chat completion. Returns the parsed upstream JSON body.
     /// ADR-023: `endpoint` selects the address (priority order) used for
     /// this request.
@@ -265,6 +272,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            check_slots_before_dispatch: false,
             multimodal: None,
         }
     }

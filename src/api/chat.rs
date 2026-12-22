@@ -23,7 +23,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
@@ -43,6 +43,10 @@ use crate::scheduler::SchedulerHandle;
 use crate::scheduler::affinity;
 use crate::types::Completion;
 use crate::types::{QueuedRequest, RequestId, SessionKey, SubmitEvent};
+
+/// ADR-024: short fixed timeout for the pre-dispatch `/slots` re-read
+/// (JIT occupancy check). Fail-open: a timeout dispatches as usual.
+const JIT_SLOTS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // GET /v1/models
@@ -215,6 +219,55 @@ pub async fn chat_completions(
         };
         // ADR-023: keep the address index within the configured list.
         endpoint = endpoint.min(backend.endpoint_count() - 1);
+
+        // ADR-024: opt-in pre-dispatch occupancy check. Re-read the
+        // backend's `/slots` right before sending to close the
+        // `probe_interval_secs` staleness window: a backend that became
+        // busy after the last probe is not used — the assignment is
+        // yielded and the request re-queued avoiding it. Fail-open: any
+        // check failure (timeout, missing endpoint, malformed data)
+        // dispatches as usual.
+        if backend.check_slots_before_dispatch
+            && let Some(observation) = jit_check_busy(&state, &backend, endpoint).await
+        {
+            warn!(
+                request_id = current_id,
+                backend = %backend_id,
+                busy = observation.counts.as_ref().map(|c| c.busy),
+                total = observation.counts.as_ref().map(|c| c.total),
+                "pre-dispatch slot check: backend busy; yielding assignment"
+            );
+            // Feed the fresh observation back into the capacity policy so
+            // the busy backend is not re-selected before the next probe
+            // (anti ping-pong; the flag requires use_slots_for_capacity,
+            // which is what makes the policy consume the observation).
+            state.states.update_slots(&backend_id, observation).await;
+            state.scheduler.yield_assignment(current_id);
+            match resubmit_retry(
+                &state,
+                &profile,
+                &session,
+                &parsed,
+                want_stream,
+                backend_id.clone(),
+                &mut guard,
+            )
+            .await
+            {
+                Ok((new_id, new_backend)) => {
+                    current_id = new_id;
+                    backend_id = new_backend;
+                    // Fresh backend: start from its active address.
+                    endpoint = state.states.active_endpoint(&backend_id).await.unwrap_or(0);
+                    continue;
+                }
+                Err(e) => {
+                    guard.finish();
+                    return ApiErrorResponse::from_error(&e).into_response();
+                }
+            }
+        }
+
         let body_for_call = parsed.clone();
 
         if want_stream {
@@ -516,6 +569,44 @@ async fn next_endpoint(
     None
 }
 
+/// ADR-024: pre-dispatch occupancy check. Re-reads the backend's `/slots`
+/// just before sending. Returns `Some(fresh observation)` when the backend
+/// is busy with work that is not this gateway's (the assignment should be
+/// yielded); `None` means proceed — no slot data, or any failure
+/// (fail-open: missing data never penalises, ADR-019/022).
+///
+/// Reservation-aware formula: the request being checked holds a
+/// reservation but has not reached the backend yet, so the gateway's own
+/// in-flight work accounts for `active - 1` busy slots. Defer when the
+/// observed busy count exceeds that — the remainder is external load.
+/// `max(1)` guards the (theoretically impossible) zero-reservation case.
+async fn jit_check_busy(
+    state: &Arc<AppState>,
+    backend: &crate::config::BackendConfig,
+    endpoint: usize,
+) -> Option<crate::monitor::SlotsObservation> {
+    let observation = crate::monitor::fetch_slot_counts(
+        state.backend.slots_http(),
+        backend,
+        endpoint,
+        JIT_SLOTS_CHECK_TIMEOUT,
+    )
+    .await?;
+    let counts = observation.counts.as_ref()?; // no slot data (ADR-022) -> proceed
+    let snap = state.scheduler.snapshot().await;
+    let active = snap
+        .backends
+        .iter()
+        .find(|b| b.backend_id == backend.id)
+        .map(|b| b.active)
+        .unwrap_or(0);
+    if counts.busy >= active.max(1) {
+        Some(observation)
+    } else {
+        None
+    }
+}
+
 /// Release a failed assigned request and map the error to a response.
 fn finish_failed(
     guard: &mut RequestGuard,
@@ -757,6 +848,7 @@ mod tests {
             slots_path: None,
             metrics_path: None,
             use_slots_for_capacity: false,
+            check_slots_before_dispatch: false,
             multimodal: None,
         }
     }
@@ -1530,5 +1622,222 @@ mod tests {
         fn drop(&mut self) {
             self.gone.store(true, Ordering::SeqCst);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-024: pre-dispatch occupancy check (check_slots_before_dispatch)
+    // -----------------------------------------------------------------------
+
+    /// Mock upstream: chat echo + a `/slots` endpoint with a fixed busy
+    /// state; counts chat hits and slot reads separately.
+    fn slots_echo_app(
+        busy: bool,
+        chat_hits: Arc<AtomicUsize>,
+        slot_hits: Arc<AtomicUsize>,
+    ) -> axum::Router {
+        type SlotsState = (bool, Arc<AtomicUsize>, Arc<AtomicUsize>);
+        async fn echo(
+            State((_busy, chat_hits, _slot_hits)): State<SlotsState>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            chat_hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "model": body.get("model").cloned().unwrap_or(Value::Null),
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "pong"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
+            }))
+        }
+        async fn slots(State((busy, _chat_hits, slot_hits)): State<SlotsState>) -> Json<Value> {
+            slot_hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!([{"id": 0, "is_processing": busy}]))
+        }
+        axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(echo))
+            .route("/slots", axum::routing::get(slots))
+            .with_state((busy, chat_hits, slot_hits))
+    }
+
+    /// ADR-024: the pre-dispatch check re-reads `/slots`; a backend busy
+    /// with external work is not used even when better-ranked — the
+    /// assignment is yielded and the request lands on the alternate.
+    #[tokio::test]
+    async fn jit_check_defers_busy_backend_to_alternate() {
+        let (chat_a, slots_a) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let up_a = spawn_mock(slots_echo_app(true, chat_a.clone(), slots_a.clone())).await;
+        let up_b = spawn_mock(echo_app()).await;
+        let mut b1 = backend_cfg("a-busy", format!("http://{up_a}"), 1, 1);
+        b1.slots_path = Some("/slots".into());
+        b1.use_slots_for_capacity = true;
+        b1.check_slots_before_dispatch = true;
+        let b2 = backend_cfg("b-free", format!("http://{up_b}"), 1, 2);
+        let cfg = config_with(
+            vec![b1, b2],
+            vec![profile_cfg("p1", &["a-busy", "b-free"], Strategy::Quality)],
+        );
+        let (base, h, token) = spawn_gateway(
+            cfg,
+            &[
+                ("a-busy", NodeHealth::Healthy),
+                ("b-free", NodeHealth::Healthy),
+            ],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "pong");
+        // The busy backend was checked (JIT read) but never served.
+        assert_eq!(
+            slots_a.load(Ordering::SeqCst),
+            1,
+            "JIT check must read /slots once"
+        );
+        assert_eq!(
+            chat_a.load(Ordering::SeqCst),
+            0,
+            "busy backend must not serve"
+        );
+        // The request completed on the alternate backend.
+        let snap = h.snapshot().await;
+        let last = snap.recent.back().expect("activity entry");
+        assert_eq!(last.backend.as_deref(), Some("b-free"));
+        token.cancel();
+    }
+
+    /// ADR-024: the check fails open — a backend whose `/slots` is missing
+    /// (404) still serves; missing data never penalises (ADR-022).
+    #[tokio::test]
+    async fn jit_check_fail_open_when_slots_missing() {
+        let up = spawn_mock(echo_app()).await; // no /slots route -> 404
+        let mut b1 = backend_cfg("b1", format!("http://{up}"), 1, 1);
+        b1.slots_path = Some("/slots".into());
+        b1.use_slots_for_capacity = true;
+        b1.check_slots_before_dispatch = true;
+        let cfg = config_with(
+            vec![b1],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "missing /slots must not block dispatch"
+        );
+        token.cancel();
+    }
+
+    /// ADR-024: a free slot passes the check; the backend serves.
+    #[tokio::test]
+    async fn jit_check_proceeds_when_slot_free() {
+        let (chat_hits, slot_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let up = spawn_mock(slots_echo_app(false, chat_hits.clone(), slot_hits.clone())).await;
+        let mut b1 = backend_cfg("b1", format!("http://{up}"), 1, 1);
+        b1.slots_path = Some("/slots".into());
+        b1.use_slots_for_capacity = true;
+        b1.check_slots_before_dispatch = true;
+        let cfg = config_with(
+            vec![b1],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            slot_hits.load(Ordering::SeqCst),
+            1,
+            "JIT check must read /slots"
+        );
+        assert_eq!(
+            chat_hits.load(Ordering::SeqCst),
+            1,
+            "backend serves exactly once"
+        );
+        token.cancel();
+    }
+
+    /// ADR-024: when every backend is busy, deferrals settle in the queue
+    /// instead of cycling — the fed-back observations make the policy see
+    /// both backends occupied (bounded JIT reads, no yield/resubmit hot
+    /// loop), and the request waits like any all-busy request.
+    #[tokio::test]
+    async fn jit_check_all_busy_settles_in_queue() {
+        let (chat_a, slots_a) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (chat_b, slots_b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let up_a = spawn_mock(slots_echo_app(true, chat_a.clone(), slots_a.clone())).await;
+        let up_b = spawn_mock(slots_echo_app(true, chat_b.clone(), slots_b.clone())).await;
+        let mut b1 = backend_cfg("a-busy", format!("http://{up_a}"), 1, 1);
+        b1.slots_path = Some("/slots".into());
+        b1.use_slots_for_capacity = true;
+        b1.check_slots_before_dispatch = true;
+        let mut b2 = backend_cfg("b-busy", format!("http://{up_b}"), 1, 2);
+        b2.slots_path = Some("/slots".into());
+        b2.use_slots_for_capacity = true;
+        b2.check_slots_before_dispatch = true;
+        let cfg = config_with(
+            vec![b1, b2],
+            vec![profile_cfg("p1", &["a-busy", "b-busy"], Strategy::Quality)],
+        );
+        let (base, h, token) = spawn_gateway(
+            cfg,
+            &[
+                ("a-busy", NodeHealth::Healthy),
+                ("b-busy", NodeHealth::Healthy),
+            ],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        // The request must not complete while both backends are busy.
+        let pending = tokio::time::timeout(
+            Duration::from_millis(500),
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+                .send(),
+        )
+        .await;
+        assert!(
+            pending.is_err(),
+            "request must wait in the queue, not complete"
+        );
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 1, "deferrals must settle in the queue");
+        // Bounded work: one JIT read per backend, then the policy sees both
+        // occupied (fed-back observations) — no hot yield/resubmit loop.
+        assert_eq!(
+            slots_a.load(Ordering::SeqCst) + slots_b.load(Ordering::SeqCst),
+            2,
+            "exactly one JIT read per backend"
+        );
+        assert_eq!(
+            chat_a.load(Ordering::SeqCst) + chat_b.load(Ordering::SeqCst),
+            0,
+            "busy backends must not serve"
+        );
+        token.cancel();
     }
 }
