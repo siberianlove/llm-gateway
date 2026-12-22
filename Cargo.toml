@@ -1,6 +1,6 @@
 [package]
 name = "llm-gateway"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "OpenAI-compatible gateway in front of multiple llama.cpp nodes"
 license = "MIT"
