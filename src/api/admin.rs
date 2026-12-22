@@ -155,7 +155,8 @@ pub async fn config_dump(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "session_header": c.session_header,
         "backends": c.backends.iter().map(|b| json!({
             "id": b.id,
-            "endpoint": b.endpoint.to_string(),
+            // ADR-023: ordered address list (priority order).
+            "endpoints": b.endpoints.iter().map(|e| e.url.to_string()).collect::<Vec<_>>(),
             "model_family": b.model_family,
             "backend_model": b.backend_model,
             "quantization": b.quantization,
@@ -165,8 +166,8 @@ pub async fn config_dump(State(state): State<Arc<AppState>>) -> impl IntoRespons
             "health_path": b.health.path,
             "slots_path": b.slots_path,
             "metrics_path": b.metrics_path,
-            // ADR-019: presence flag only — the value itself is never rendered.
-            "authorization_configured": b.authorization.is_some(),
+            // ADR-019/ADR-023: presence flag only — values are never rendered.
+            "authorization_configured": b.endpoints.iter().any(|e| e.authorization.is_some()),
         })).collect::<Vec<_>>(),
         "profiles": c.profiles.iter().map(|p| json!({
             "id": p.id,
@@ -188,8 +189,8 @@ mod tests {
     use super::*;
     use crate::api::router;
     use crate::config::{
-        AdminConfig, BackendConfig, DefaultsConfig, GatewayConfig, HealthConfig, ProfileConfig,
-        ServerConfig, Strategy,
+        AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
+        ProfileConfig, ServerConfig, Strategy,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -202,7 +203,10 @@ mod tests {
     fn backend_cfg(id: &str, endpoint: String, max_parallel: u32, rank: u32) -> BackendConfig {
         BackendConfig {
             id: id.to_string(),
-            endpoint: endpoint.parse().unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: endpoint.parse().unwrap(),
+                authorization: None,
+            }],
             model_family: Some("test-model".into()),
             backend_model: "test-model-gguf".into(),
             quantization: Some(format!("q{rank}")),
@@ -220,7 +224,6 @@ mod tests {
             metrics_path: None,
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -262,11 +265,11 @@ mod tests {
         let token = CancellationToken::new();
         let (handle, _join) = scheduler::spawn(
             config.clone(),
-            states,
+            states.clone(),
             token.clone(),
             Duration::from_millis(10),
         );
-        let state = AppState::new(config, handle);
+        let state = AppState::new(config, handle, states);
         let app = router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -409,7 +412,7 @@ mod tests {
     #[tokio::test]
     async fn admin_config_dump_never_renders_backend_authorization() {
         let mut b = backend_cfg("b1", "http://127.0.0.1:9".into(), 1, 1);
-        b.authorization = Some("backend-secret-value".into());
+        b.endpoints[0].authorization = Some("backend-secret-value".into());
         let base = spawn_gateway(config_with(
             vec![b],
             vec![ProfileConfig {

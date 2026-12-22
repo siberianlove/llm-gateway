@@ -28,6 +28,7 @@ use axum::routing::{get, post};
 use crate::backend::BackendClient;
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
+use crate::monitor::NodeStates;
 use crate::scheduler::SchedulerHandle;
 
 /// Upstream connect timeout. Generations are long-lived, so no read timeout
@@ -37,6 +38,9 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct AppState {
     pub config: Arc<GatewayConfig>,
     pub scheduler: SchedulerHandle,
+    /// Monitor state shared with the API layer: ADR-023 endpoint selection
+    /// reads the active address (first healthy in priority order) here.
+    pub states: NodeStates,
     pub backend: BackendClient,
     /// Gateway start instant (uptime for /admin/status and /metrics).
     pub started_at: Instant,
@@ -44,10 +48,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Arc<GatewayConfig>, scheduler: SchedulerHandle) -> Self {
+    pub fn new(config: Arc<GatewayConfig>, scheduler: SchedulerHandle, states: NodeStates) -> Self {
         Self {
             config,
             scheduler,
+            states,
             backend: BackendClient::new(UPSTREAM_CONNECT_TIMEOUT),
             started_at: Instant::now(),
             next_request_id: AtomicU64::new(1),

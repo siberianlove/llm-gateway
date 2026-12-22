@@ -168,6 +168,11 @@ pub struct QueueInfo {
 pub struct BackendInfo {
     pub backend_id: BackendId,
     pub health: crate::monitor::NodeHealth,
+    /// Active address base URL (ADR-023): the first healthy address in
+    /// priority order. `None` while no address is healthy or the backend
+    /// was never probed. URLs are never exported to Prometheus (ADR-023
+    /// point 5): this is UI/admin-status only.
+    pub active_base_url: Option<String>,
     pub active: usize,
     pub max_parallel: u32,
     pub quality_rank: u32,

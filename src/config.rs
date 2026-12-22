@@ -161,11 +161,39 @@ impl Default for RawHealth {
     }
 }
 
+/// One address of a backend (ADR-023). Either a plain URL string or a
+/// mapping with a per-address `Authorization` override. The position in
+/// the `endpoints` list is the priority: index 0 is used first.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RawEndpoint {
+    Plain(String),
+    Detailed {
+        url: String,
+        /// Per-address `Authorization` override (ADR-019/ADR-023): wins
+        /// over the backend-level value for this address only.
+        #[serde(default)]
+        authorization: Option<String>,
+        /// Env-var fallback for the per-address override.
+        #[serde(default)]
+        authorization_env: Option<String>,
+    },
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawBackend {
     pub id: String,
-    pub endpoint: String,
+    /// Single-address form (legacy): equivalent to a one-entry `endpoints`
+    /// list. Mutually exclusive with `endpoints` (ADR-023).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Ordered address list (ADR-023): first entry = highest priority. The
+    /// gateway always uses the first healthy address and fails over to the
+    /// next address on a connection-level failure, before any bytes reach
+    /// the client.
+    #[serde(default)]
+    pub endpoints: Vec<RawEndpoint>,
     #[serde(default)]
     pub model_family: Option<String>,
     /// Value sent upstream as the `model` field. Defaults to model_family.
@@ -316,10 +344,22 @@ pub struct HealthConfig {
     pub recovery_threshold: u32,
 }
 
+/// One validated address of a backend (ADR-023). `authorization` is the
+/// *effective* value: the per-address override when configured, otherwise
+/// the backend-level value (ADR-019 inheritance). Never logged, never
+/// rendered by `/admin/config` (only a boolean flag is exposed there).
+#[derive(Debug, Clone)]
+pub struct EndpointConfig {
+    pub url: Url,
+    pub authorization: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendConfig {
     pub id: BackendId,
-    pub endpoint: Url,
+    /// Ordered addresses; index 0 = highest priority (ADR-023). Always
+    /// non-empty — validation rejects a backend without addresses.
+    pub endpoints: Vec<EndpointConfig>,
     pub model_family: Option<String>,
     pub backend_model: String,
     pub quantization: Option<String>,
@@ -333,19 +373,34 @@ pub struct BackendConfig {
     pub use_slots_for_capacity: bool,
     /// ADR-021: multimodal capability (`None` = unrestricted). See RawBackend.
     pub multimodal: Option<bool>,
-    /// Resolved verbatim `Authorization` header value (ADR-019): YAML literal
-    /// or the `authorization_env` environment variable. Never logged, never
-    /// rendered by `/admin/config` (only a boolean flag is exposed there).
-    pub authorization: Option<String>,
 }
 
 impl BackendConfig {
-    pub fn base_url(&self) -> String {
-        let mut s = self.endpoint.as_str().to_string();
+    /// Base URL of the address at `idx` (trailing slashes trimmed).
+    pub fn base_url_at(&self, idx: usize) -> String {
+        let mut s = self.endpoints[idx].url.as_str().to_string();
         while s.ends_with('/') {
             s.pop();
         }
         s
+    }
+
+    /// Base URL of the highest-priority address (index 0).
+    pub fn base_url(&self) -> String {
+        self.base_url_at(0)
+    }
+
+    /// Number of configured addresses (>= 1 after validation).
+    pub fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    /// Effective `Authorization` value for the address at `idx`
+    /// (ADR-019/ADR-023). Never logged.
+    pub fn auth_at(&self, idx: usize) -> Option<&str> {
+        self.endpoints
+            .get(idx)
+            .and_then(|e| e.authorization.as_deref())
     }
 }
 
@@ -452,16 +507,40 @@ impl RawConfig {
             }
             backend_ids.push(&rb.id);
 
-            let endpoint = match parse_endpoint(&rb.endpoint) {
-                Ok(u) => u,
-                Err(e) => {
-                    errors.push(format!(
-                        "{ctx}: invalid endpoint '{eb}': {e}",
-                        eb = rb.endpoint
-                    ));
-                    continue;
-                }
-            };
+            // ADR-023: resolve the address list. The legacy single
+            // `endpoint` and the ordered `endpoints` list are mutually
+            // exclusive; a backend must have at least one address.
+            if rb.endpoint.is_some() && !rb.endpoints.is_empty() {
+                errors.push(format!(
+                    "{ctx}: use either 'endpoint' or 'endpoints', not both"
+                ));
+                continue;
+            }
+            let raw_endpoints: Vec<(&str, Option<&str>, Option<&str>)> =
+                match (rb.endpoint.as_deref(), rb.endpoints.as_slice()) {
+                    (Some(url), _) => vec![(url, None, None)],
+                    (None, eps) if !eps.is_empty() => eps
+                        .iter()
+                        .map(|e| match e {
+                            RawEndpoint::Plain(s) => (s.as_str(), None, None),
+                            RawEndpoint::Detailed {
+                                url,
+                                authorization,
+                                authorization_env,
+                            } => (
+                                url.as_str(),
+                                authorization.as_deref(),
+                                authorization_env.as_deref(),
+                            ),
+                        })
+                        .collect(),
+                    (None, _) => {
+                        errors.push(format!(
+                            "{ctx}: at least one address is required ('endpoint' or 'endpoints')"
+                        ));
+                        continue;
+                    }
+                };
             if rb.max_parallel < 1 {
                 errors.push(format!("{ctx}: max_parallel must be >= 1"));
             }
@@ -510,9 +589,40 @@ impl RawConfig {
                 ));
             }
 
+            // ADR-023: validate every address, in priority order. A
+            // per-address Authorization override wins for that address;
+            // otherwise it inherits the backend-level value (ADR-019).
+            let mut endpoints = Vec::with_capacity(raw_endpoints.len());
+            let mut endpoints_ok = true;
+            for (j, (url_str, auth, auth_env)) in raw_endpoints.iter().enumerate() {
+                let url = match parse_endpoint(url_str) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        errors.push(format!("{ctx}: invalid endpoint '{s}': {e}", s = url_str));
+                        endpoints_ok = false;
+                        continue;
+                    }
+                };
+                let own = resolve_secret(*auth, *auth_env, |name| std::env::var(name).ok());
+                if let Some(v) = own.as_deref()
+                    && v.chars().any(|c| c.is_ascii_control())
+                {
+                    errors.push(format!(
+                        "{ctx}: endpoints[{j}] authorization must not contain control characters"
+                    ));
+                }
+                endpoints.push(EndpointConfig {
+                    url,
+                    authorization: own.or_else(|| authorization.clone()),
+                });
+            }
+            if !endpoints_ok {
+                continue;
+            }
+
             backends.push(BackendConfig {
                 id: rb.id.clone(),
-                endpoint,
+                endpoints,
                 model_family: rb.model_family.clone(),
                 backend_model,
                 quantization: rb.quantization.clone(),
@@ -530,7 +640,6 @@ impl RawConfig {
                 metrics_path: rb.metrics_path.clone(),
                 use_slots_for_capacity: rb.use_slots_for_capacity,
                 multimodal: rb.multimodal,
-                authorization,
             });
         }
 
@@ -1108,7 +1217,11 @@ profiles:
   - {id: p1, strategy: quality, targets: [n1]}
 "#;
         let cfg = parse(y).expect("valid config");
-        assert_eq!(cfg.backends[0].authorization.as_deref(), Some("Bearer tok"));
+        // ADR-023: the effective Authorization value lives on the address.
+        assert_eq!(
+            cfg.backends[0].endpoints[0].authorization.as_deref(),
+            Some("Bearer tok")
+        );
     }
 
     /// ADR-019: values that cannot form an HTTP header are rejected at
@@ -1123,6 +1236,120 @@ profiles:
 "#;
         let errs = parse(y).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("authorization")));
+        assert!(!errs.iter().any(|e| e.contains("bad")));
+    }
+
+    /// ADR-023: `endpoints` is an ordered address list; the first entry is
+    /// the highest priority. Plain strings and detailed mappings mix.
+    #[test]
+    fn endpoints_list_parses_with_priority_order() {
+        let y = r#"
+backends:
+  - id: n1
+    endpoints:
+      - "http://127.0.0.1:9001"
+      - url: "http://127.0.0.1:9002"
+        authorization: "Bearer tunnel"
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("endpoints list must validate");
+        let b = &cfg.backends[0];
+        assert_eq!(b.endpoint_count(), 2);
+        assert_eq!(b.base_url_at(0), "http://127.0.0.1:9001");
+        assert_eq!(b.base_url_at(1), "http://127.0.0.1:9002");
+        // Variant C: a per-address override applies to that address only;
+        // an address without one has no override of its own (it inherits
+        // the backend-level value, resolved below).
+        assert_eq!(b.auth_at(0), None);
+        assert_eq!(b.auth_at(1), Some("Bearer tunnel"));
+    }
+
+    /// ADR-019 + ADR-023: addresses without their own override inherit the
+    /// backend-level `Authorization`.
+    #[test]
+    fn endpoint_auth_inherits_backend_authorization() {
+        let y = r#"
+backends:
+  - id: n1
+    endpoints:
+      - "http://127.0.0.1:9001"
+      - "http://127.0.0.1:9002"
+    authorization: "Bearer gw"
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("valid config");
+        assert_eq!(cfg.backends[0].auth_at(0), Some("Bearer gw"));
+        assert_eq!(cfg.backends[0].auth_at(1), Some("Bearer gw"));
+    }
+
+    /// ADR-023: `endpoint` and `endpoints` together is a config error.
+    #[test]
+    fn endpoint_and_endpoints_together_rejected() {
+        let y = r#"
+backends:
+  - id: n1
+    endpoint: "http://127.0.0.1:9001"
+    endpoints: ["http://127.0.0.1:9002"]
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("not both")));
+    }
+
+    /// ADR-023: a backend needs at least one address.
+    #[test]
+    fn missing_all_endpoints_rejected() {
+        let y = r#"
+backends:
+  - id: n1
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("at least one address")));
+    }
+
+    /// ADR-023: an invalid URL anywhere in the list rejects the backend;
+    /// the error keeps the offending address verbatim.
+    #[test]
+    fn invalid_url_in_endpoints_rejected() {
+        let y = r#"
+backends:
+  - id: n1
+    endpoints:
+      - "http://127.0.0.1:9001"
+      - "ftp://nope"
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("invalid endpoint")));
+    }
+
+    /// ADR-019 + ADR-023: a per-address override that cannot form a header
+    /// is rejected; the error never echoes the value.
+    #[test]
+    fn endpoint_authorization_control_chars_rejected() {
+        let y = r#"
+backends:
+  - id: n1
+    endpoints:
+      - url: "http://127.0.0.1:9001"
+        authorization: "Bearer bad\nvalue"
+    quality_rank: 0
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("control characters")));
         assert!(!errs.iter().any(|e| e.contains("bad")));
     }
 }

@@ -388,14 +388,17 @@ pub fn decide(inp: &PolicyInput) -> PolicyOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{HealthConfig, Strategy};
+    use crate::config::{EndpointConfig, HealthConfig, Strategy};
     use crate::monitor::{NodeHealth, SlotCounts, SlotsObservation};
     use std::collections::{BTreeMap, VecDeque};
 
     fn backend(id: &str, rank: u32, max_parallel: u32) -> BackendConfig {
         BackendConfig {
             id: id.to_string(),
-            endpoint: "http://127.0.0.1:9".parse().unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: "http://127.0.0.1:9".parse().unwrap(),
+                authorization: None,
+            }],
             model_family: Some("m".into()),
             backend_model: "m-gguf".into(),
             quantization: None,
@@ -413,7 +416,6 @@ mod tests {
             metrics_path: None,
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -421,6 +423,10 @@ mod tests {
         NodeState {
             backend_id: id.to_string(),
             health: NodeHealth::Healthy,
+            // ADR-023: policy only reads aggregate health; the address list
+            // stays empty and address 0 is the active one.
+            endpoints: Vec::new(),
+            active_endpoint: Some(0),
             last_checked_at: None,
             consecutive_failures: 0,
             consecutive_successes: 1,

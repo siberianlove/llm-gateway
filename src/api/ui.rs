@@ -30,8 +30,8 @@ mod tests {
     use super::*;
     use crate::api::router;
     use crate::config::{
-        AdminConfig, BackendConfig, DefaultsConfig, GatewayConfig, HealthConfig, ProfileConfig,
-        ServerConfig, Strategy,
+        AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
+        ProfileConfig, ServerConfig, Strategy,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -60,7 +60,10 @@ mod tests {
             session_header: None,
             backends: vec![BackendConfig {
                 id: "b1".into(),
-                endpoint: "http://127.0.0.1:9".parse().unwrap(),
+                endpoints: vec![EndpointConfig {
+                    url: "http://127.0.0.1:9".parse().unwrap(),
+                    authorization: None,
+                }],
                 model_family: Some("test-model".into()),
                 backend_model: "test-model-gguf".into(),
                 quantization: Some("q4".into()),
@@ -78,7 +81,6 @@ mod tests {
                 metrics_path: None,
                 use_slots_for_capacity: false,
                 multimodal: None,
-                authorization: None,
             }],
             profiles: vec![ProfileConfig {
                 id: "p1".into(),
@@ -99,11 +101,11 @@ mod tests {
         states.force_health("b1", NodeHealth::Healthy).await;
         let (handle, _join) = scheduler::spawn(
             config.clone(),
-            states,
+            states.clone(),
             CancellationToken::new(),
             Duration::from_millis(10),
         );
-        let app = router(crate::api::AppState::new(config, handle));
+        let app = router(crate::api::AppState::new(config, handle, states));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

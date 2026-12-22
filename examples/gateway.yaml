@@ -28,7 +28,17 @@ defaults:
 
 backends:
   - id: pc1
-    endpoint: "http://192.168.1.10:8080"
+    # ADR-023: multiple addresses per backend with strict priority. The
+    # gateway always uses the first healthy address and fails over to the
+    # next one on a connection-level failure — before any bytes reach the
+    # client. `endpoint: "http://..."` (single address) stays valid and is
+    # equivalent to a one-entry list; the two forms are mutually exclusive.
+    endpoints:
+      - "http://192.168.1.10:8080"          # priority 1: LAN
+      - url: "https://pc1.example.com"      # priority 2: internet (tunnel)
+        # Per-address auth override; without it the backend-level
+        # `authorization` / `authorization_env` applies (ADR-019):
+        # authorization_env: "PC1_TUNNEL_AUTHORIZATION"
     model_family: "qwen4-35b-a3b"
     backend_model: "qwen4-35b-a3b-Q8_0"   # value sent upstream as `model`
     quantization: "Q8_0"

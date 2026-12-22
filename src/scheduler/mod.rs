@@ -559,6 +559,7 @@ impl Scheduler {
             .map(|b| BackendInfo {
                 backend_id: b.id.clone(),
                 health: NodeHealth::Unknown, // caller attaches monitor health
+                active_base_url: None,       // caller attaches monitor state
                 active: self.reservation(&b.id),
                 max_parallel: b.max_parallel,
                 quality_rank: b.quality_rank,
@@ -645,6 +646,16 @@ pub fn spawn(
                             for bi in &mut snap.backends {
                                 if let Some(st) = monitor.get(&bi.backend_id) {
                                     bi.health = st.health;
+                                    // ADR-023: expose the active address so
+                                    // the dashboard shows which path is in use.
+                                    bi.active_base_url = st.active_endpoint.and_then(|idx| {
+                                        sched
+                                            .config
+                                            .backends
+                                            .iter()
+                                            .find(|b| b.id == bi.backend_id)
+                                            .map(|b| b.base_url_at(idx))
+                                    });
                                 }
                             }
                             let _ = tx.send(snap);
@@ -695,14 +706,19 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AdminConfig, DefaultsConfig, HealthConfig, ServerConfig, Strategy};
+    use crate::config::{
+        AdminConfig, DefaultsConfig, EndpointConfig, HealthConfig, ServerConfig, Strategy,
+    };
     use crate::monitor::NodeHealth;
     use std::net::SocketAddr;
 
     fn backend_cfg(id: &str, max_parallel: u32, rank: u32) -> BackendConfig {
         BackendConfig {
             id: id.to_string(),
-            endpoint: "http://127.0.0.1:9".parse().unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: "http://127.0.0.1:9".parse().unwrap(),
+                authorization: None,
+            }],
             model_family: Some("test-model".into()),
             backend_model: "test-model-gguf".into(),
             quantization: Some(format!("q{rank}")),
@@ -720,7 +736,6 @@ mod tests {
             metrics_path: None,
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -1309,6 +1324,40 @@ mod tests {
         assert_eq!(b2.health, NodeHealth::Unknown);
         assert_eq!(snap.active, 0);
         assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// ADR-023: the snapshot exposes the active address (first healthy
+    /// address in priority order) so the dashboard shows which path is in
+    /// use. `None` while no address is healthy.
+    #[tokio::test]
+    async fn snapshot_reports_active_base_url() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states
+            .force_health_active("b1", NodeHealth::Healthy, Some(0))
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(
+            b1.active_base_url.as_deref(),
+            Some("http://127.0.0.1:9"),
+            "active address must be exposed in the snapshot"
+        );
+        // No healthy address -> no active address exposed.
+        states
+            .force_health_active("b1", NodeHealth::Unavailable, None)
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(b1.active_base_url, None);
         h.shutdown();
         sd.cancel();
         let _ = join.await;

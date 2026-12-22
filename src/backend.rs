@@ -3,9 +3,11 @@
 //! Forwards OpenAI-shaped chat completion requests to `llama-server` nodes.
 //! Per ADR-010 requests are constructed from an allowlist — client headers are
 //! never blind-forwarded, and the upstream `model` field is replaced with the
-//! deployment's configured `backend_model`. Per ADR-019 a per-backend
-//! `Authorization` header value may be configured; it is sent verbatim to
-//! health, slots, metrics, and chat requests and is never logged.
+//! deployment's configured `backend_model`. Per ADR-019/ADR-023 an
+//! `Authorization` header value may be configured per backend and per
+//! address (a per-address value overrides the backend-level one for that
+//! address only); it is sent verbatim to health, slots, metrics, and chat
+//! requests and is never logged.
 
 use std::time::Duration;
 
@@ -57,15 +59,18 @@ impl BackendClient {
     }
 
     /// Non-streaming chat completion. Returns the parsed upstream JSON body.
+    /// ADR-023: `endpoint` selects the address (priority order) used for
+    /// this request.
     pub async fn chat(
         &self,
         backend: &BackendConfig,
+        endpoint: usize,
         mut body: serde_json::Value,
         cancel: &CancellationToken,
         extra_headers: Option<&HeaderMap>,
     ) -> Result<serde_json::Value, GatewayError> {
         rewrite_model(backend, &mut body);
-        let url = backend.base_url() + CHAT_PATH;
+        let url = backend.base_url_at(endpoint) + CHAT_PATH;
         let builder = self
             .http
             .post(&url)
@@ -73,7 +78,8 @@ impl BackendClient {
             .header(ACCEPT, "application/json")
             .json(&body);
         let builder = apply_extra_headers(builder, extra_headers);
-        let builder = match auth_header_value(backend.authorization.as_deref()) {
+        // ADR-019/ADR-023: the address's effective Authorization value.
+        let builder = match auth_header_value(backend.auth_at(endpoint)) {
             Some(hv) => builder.header(AUTHORIZATION, hv),
             None => builder,
         };
@@ -102,16 +108,18 @@ impl BackendClient {
     }
 
     /// Streaming chat completion. Returns once upstream response headers are
-    /// received; the body streams afterwards.
+    /// received; the body streams afterwards. ADR-023: `endpoint` selects
+    /// the address (priority order) used for this request.
     pub async fn chat_stream(
         &self,
         backend: &BackendConfig,
+        endpoint: usize,
         mut body: serde_json::Value,
         cancel: &CancellationToken,
         extra_headers: Option<&HeaderMap>,
     ) -> Result<UpstreamStream, GatewayError> {
         rewrite_model(backend, &mut body);
-        let url = backend.base_url() + CHAT_PATH;
+        let url = backend.base_url_at(endpoint) + CHAT_PATH;
         let builder = self
             .http
             .post(&url)
@@ -119,7 +127,7 @@ impl BackendClient {
             .header(ACCEPT, "text/event-stream")
             .json(&body);
         let builder = apply_extra_headers(builder, extra_headers);
-        let builder = match auth_header_value(backend.authorization.as_deref()) {
+        let builder = match auth_header_value(backend.auth_at(endpoint)) {
             Some(hv) => builder.header(AUTHORIZATION, hv),
             None => builder,
         };
@@ -226,7 +234,7 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::HealthConfig;
+    use crate::config::{EndpointConfig, HealthConfig};
     use crate::testutil::spawn_mock;
     use axum::Json;
     use axum::body::Body;
@@ -237,7 +245,10 @@ mod tests {
     fn test_backend(port: u16) -> BackendConfig {
         BackendConfig {
             id: "t".into(),
-            endpoint: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+                authorization: None,
+            }],
             model_family: Some("test-model".into()),
             backend_model: "test-model-upstream".into(),
             quantization: None,
@@ -255,7 +266,6 @@ mod tests {
             metrics_path: None,
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -288,7 +298,7 @@ mod tests {
 
         let body = serde_json::json!({"model": "some-profile", "messages": []});
         let cancel = CancellationToken::new();
-        let out = client.chat(&backend, body, &cancel, None).await.unwrap();
+        let out = client.chat(&backend, 0, body, &cancel, None).await.unwrap();
         assert_eq!(out["id"], "chatcmpl-1");
         // model rewritten to backend_model (ADR-010)
         assert_eq!(out["model"], "test-model-upstream");
@@ -320,18 +330,18 @@ mod tests {
         let addr = spawn_mock(app).await;
         let client = BackendClient::new(std::time::Duration::from_secs(2));
         let mut backend = test_backend(addr.port());
-        backend.authorization = Some("Bearer test-token".into());
+        backend.endpoints[0].authorization = Some("Bearer test-token".into());
 
         let cancel = CancellationToken::new();
         let body = serde_json::json!({"model": "some-profile", "messages": []});
-        let out = client.chat(&backend, body, &cancel, None).await.unwrap();
+        let out = client.chat(&backend, 0, body, &cancel, None).await.unwrap();
         assert_eq!(out["id"], "chatcmpl-1");
 
         // Same upstream rejects when the header is absent.
-        backend.authorization = None;
+        backend.endpoints[0].authorization = None;
         let body = serde_json::json!({"model": "some-profile", "messages": []});
         let err = client
-            .chat(&backend, body, &cancel, None)
+            .chat(&backend, 0, body, &cancel, None)
             .await
             .unwrap_err();
         match err {
@@ -356,7 +366,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let err = client
-            .chat(&backend, serde_json::json!({}), &cancel, None)
+            .chat(&backend, 0, serde_json::json!({}), &cancel, None)
             .await
             .unwrap_err();
         match err {
@@ -379,7 +389,7 @@ mod tests {
         let backend = test_backend(port);
         let cancel = CancellationToken::new();
         let err = client
-            .chat(&backend, serde_json::json!({}), &cancel, None)
+            .chat(&backend, 0, serde_json::json!({}), &cancel, None)
             .await
             .unwrap_err();
         assert!(
@@ -407,7 +417,7 @@ mod tests {
             c2.cancel();
         });
         let err = client
-            .chat(&backend, serde_json::json!({}), &cancel, None)
+            .chat(&backend, 0, serde_json::json!({}), &cancel, None)
             .await
             .unwrap_err();
         assert!(matches!(err, GatewayError::Cancelled), "got {err:?}");
@@ -429,7 +439,13 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let mut stream = client
-            .chat_stream(&backend, serde_json::json!({"stream": true}), &cancel, None)
+            .chat_stream(
+                &backend,
+                0,
+                serde_json::json!({"stream": true}),
+                &cancel,
+                None,
+            )
             .await
             .unwrap()
             .into_bytes();

@@ -5,8 +5,8 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16)
-- Last updated: `2026-12-21 +05`
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17)
+- Last updated: `2026-12-22 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
 ## Goal
@@ -24,6 +24,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 - Chained gateways (ADR-020): each gateway serves `GET /slots` (llama.cpp shape, admin auth subtree); opt-in per-backend `use_slots_for_capacity` lets an upstream cap dispatch at the downstream's real free-slot count — ceiling only, reservations remain the source of truth.
 - Multimodal routing (ADR-021): per-backend `multimodal: Option<bool>` — unset/`true` = no restriction (user caveat), `false` = text-only; image requests (structural scan, images never fetched) never route to `false` backends; no capable target → 400 `vision_not_supported` at submit.
 - Empty `/slots` (ADR-022): an empty array = no observation → capacity falls back to the quota; lazy backends (e.g. Strata with the engine unloaded) still get their first request instead of deadlocking at zero capacity.
+- Multi-address backends (ADR-023): ordered `endpoints` list per backend (plain or detailed with per-address `authorization`/`authorization_env` overriding the backend-level value, ADR-019 inheritance); strict priority — active address = first healthy, failover to the next address on connection failure before any byte reaches the client; backend unavailable only when every address is down; `/slots`+`/metrics` from the active address; active address shown in UI/admin status, never in Prometheus; affinity stays at backend-id level.
 - Release hygiene (Session 14): published v0.1.0/v0.2.0 bodies filled (changelog + embedded checksums); future releases get auto-generated notes (`scripts/release-notes.sh`) and Sigstore build provenance attestations (`actions/attest@v4`) — repo is public, so attestations work on Free plans.
 
 ## Current phase result

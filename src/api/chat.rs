@@ -15,7 +15,10 @@
 //!
 //! Retries (ADR-009): at most one, only on connection-level failure before
 //! any downstream byte is committed, and never onto the failed backend
-//! (`QueuedRequest::avoid`).
+//! (`QueuedRequest::avoid`). ADR-023 extends the retry: on a connection
+//! failure the same backend is first tried on its next address (failover
+//! within the priority list); only when no address remains does the retry
+//! move to a different backend.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -194,6 +197,10 @@ pub async fn chat_completions(
     let mut current_id = request_id;
     let mut backend_id = backend_id;
     let mut attempt: u8 = 0;
+    // ADR-023: the address (index into `BackendConfig::endpoints`) the next
+    // attempt goes to. Start from the monitor's active address — the first
+    // healthy one in priority order; index 0 while unknown.
+    let mut endpoint = state.states.active_endpoint(&backend_id).await.unwrap_or(0);
     loop {
         let backend = match state.config.backend(&backend_id) {
             Some(b) => b.clone(),
@@ -206,6 +213,8 @@ pub async fn chat_completions(
                 .into_response();
             }
         };
+        // ADR-023: keep the address index within the configured list.
+        endpoint = endpoint.min(backend.endpoint_count() - 1);
         let body_for_call = parsed.clone();
 
         if want_stream {
@@ -215,7 +224,7 @@ pub async fn chat_completions(
                 state.config.defaults.total_request_timeout,
                 state
                     .backend
-                    .chat_stream(&backend, body_for_call, &token, None),
+                    .chat_stream(&backend, endpoint, body_for_call, &token, None),
             )
             .await
             {
@@ -245,6 +254,19 @@ pub async fn chat_completions(
                 Ok(Err(e)) => {
                     if is_connect_failure(&e) && attempt == 0 {
                         attempt += 1;
+                        // ADR-023: fail over to the next address of the same
+                        // backend — no bytes reached the client yet.
+                        if let Some(next) = next_endpoint(&state, &backend, endpoint).await {
+                            warn!(
+                                request_id = current_id,
+                                backend = %backend_id,
+                                from = endpoint,
+                                to = next,
+                                "upstream connect failure; failing over to the next address"
+                            );
+                            endpoint = next;
+                            continue;
+                        }
                         warn!(
                             request_id = current_id,
                             backend = %backend_id,
@@ -280,7 +302,9 @@ pub async fn chat_completions(
             // Non-streaming: bounded by the total request timeout.
             let result = tokio::time::timeout(
                 state.config.defaults.total_request_timeout,
-                state.backend.chat(&backend, body_for_call, &token, None),
+                state
+                    .backend
+                    .chat(&backend, endpoint, body_for_call, &token, None),
             )
             .await;
             match result {
@@ -298,6 +322,19 @@ pub async fn chat_completions(
                 Ok(Err(e)) => {
                     if is_connect_failure(&e) && attempt == 0 {
                         attempt += 1;
+                        // ADR-023: fail over to the next address of the same
+                        // backend — no bytes reached the client yet.
+                        if let Some(next) = next_endpoint(&state, &backend, endpoint).await {
+                            warn!(
+                                request_id = current_id,
+                                backend = %backend_id,
+                                from = endpoint,
+                                to = next,
+                                "upstream connect failure; failing over to the next address"
+                            );
+                            endpoint = next;
+                            continue;
+                        }
                         warn!(
                             request_id = current_id,
                             backend = %backend_id,
@@ -443,6 +480,40 @@ fn reject_to_error(reason: crate::types::RejectReason) -> GatewayError {
 /// retryable upstream error before commit (ADR-009).
 fn is_connect_failure(e: &GatewayError) -> bool {
     matches!(e, GatewayError::UpstreamUnreachable { .. })
+}
+
+/// ADR-023: the next address to try after a connection-level failure on
+/// `current`. Strict priority order: the first *healthy* address after
+/// `current` in the monitor's view (skipping addresses the monitor already
+/// knows to be down). When the monitor has no health data, the next address
+/// blindly. `None` when no address remains or the monitor already knows
+/// every remaining one is down.
+async fn next_endpoint(
+    state: &AppState,
+    backend: &crate::config::BackendConfig,
+    current: usize,
+) -> Option<usize> {
+    let count = backend.endpoint_count();
+    let snap = state.states.snapshot().await;
+    let st = snap.get(&backend.id);
+    // Prefer the first healthy address after `current`.
+    if let Some(i) = (current + 1..count).find(|i| {
+        st.and_then(|s| s.endpoints.get(*i))
+            .is_some_and(|e| e.health == crate::monitor::NodeHealth::Healthy)
+    }) {
+        return Some(i);
+    }
+    // No healthy candidate known: take the next address unless the monitor
+    // already knows it is down.
+    let next = current + 1;
+    if next < count
+        && !st
+            .and_then(|s| s.endpoints.get(next))
+            .is_some_and(|e| e.health == crate::monitor::NodeHealth::Unavailable)
+    {
+        return Some(next);
+    }
+    None
 }
 
 /// Release a failed assigned request and map the error to a response.
@@ -652,8 +723,8 @@ mod tests {
     use super::*;
     use crate::api::router;
     use crate::config::{
-        AdminConfig, BackendConfig, DefaultsConfig, GatewayConfig, HealthConfig, ProfileConfig,
-        ServerConfig, Strategy,
+        AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
+        ProfileConfig, ServerConfig, Strategy,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -666,7 +737,10 @@ mod tests {
     fn backend_cfg(id: &str, endpoint: String, max_parallel: u32, rank: u32) -> BackendConfig {
         BackendConfig {
             id: id.to_string(),
-            endpoint: endpoint.parse().unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: endpoint.parse().unwrap(),
+                authorization: None,
+            }],
             model_family: Some("test-model".into()),
             backend_model: "test-model-gguf".into(),
             quantization: Some(format!("q{rank}")),
@@ -684,7 +758,6 @@ mod tests {
             metrics_path: None,
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -736,11 +809,11 @@ mod tests {
         let token = CancellationToken::new();
         let (handle, _join) = scheduler::spawn(
             config.clone(),
-            states,
+            states.clone(),
             token.clone(),
             Duration::from_millis(10),
         );
-        let state = AppState::new(config, handle.clone());
+        let state = AppState::new(config, handle.clone(), states);
         let app = router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1000,7 +1073,7 @@ mod tests {
         )
         .await;
         let mut backend = backend_cfg("b1", format!("http://{up}"), 1, 1);
-        backend.authorization = Some("Bearer gw-token".into());
+        backend.endpoints[0].authorization = Some("Bearer gw-token".into());
         let cfg = config_with(
             vec![backend],
             vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
@@ -1207,6 +1280,91 @@ mod tests {
         let client = reqwest::Client::new();
         let resp = client
             .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "pong");
+        token.cancel();
+    }
+
+    /// ADR-023: a backend with multiple addresses fails over to the next
+    /// address when the first refuses connections — no byte reached the
+    /// client yet. The dead address has higher priority (index 0).
+    #[tokio::test]
+    async fn chat_fails_over_to_next_endpoint_on_connect_failure() {
+        let up = spawn_mock(echo_app()).await;
+        let dead = "http://127.0.0.1:9".to_string(); // discard port: refused
+        let mut b1 = backend_cfg("b1", format!("http://{up}"), 1, 1);
+        b1.endpoints.insert(
+            0,
+            EndpointConfig {
+                url: dead.parse().unwrap(),
+                authorization: None,
+            },
+        );
+        let cfg = config_with(
+            vec![b1],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "pong");
+        token.cancel();
+    }
+
+    /// ADR-023: dispatch starts from the monitor's active address (the
+    /// first healthy one in priority order), not blindly from index 0 —
+    /// here the monitor already knows address 0 is down.
+    #[tokio::test]
+    async fn chat_dispatches_to_monitor_active_endpoint() {
+        let up = spawn_mock(echo_app()).await;
+        let dead = "http://127.0.0.1:9".to_string(); // discard port: refused
+        let mut b1 = backend_cfg("b1", format!("http://{up}"), 1, 1);
+        b1.endpoints.insert(
+            0,
+            EndpointConfig {
+                url: dead.parse().unwrap(),
+                authorization: None,
+            },
+        );
+        let cfg = config_with(
+            vec![b1],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let config = Arc::new(cfg);
+        let states = NodeStates::new(&["b1".to_string()]);
+        // Monitor: address 0 down, address 1 (the live mock) active.
+        states
+            .force_health_active("b1", NodeHealth::Healthy, Some(1))
+            .await;
+        let token = CancellationToken::new();
+        let (handle, _join) = scheduler::spawn(
+            config.clone(),
+            states.clone(),
+            token.clone(),
+            Duration::from_millis(10),
+        );
+        let state = AppState::new(config, handle.clone(), states);
+        let app = router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
             .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
             .send()
             .await

@@ -75,3 +75,8 @@
 | API | vision scan of content parts (image_url / non-text; images never fetched) | unit | PASS | api::chat::tests::requires_vision_scan_detects_image_parts |
 | API | image request with no capable backend → 400 `vision_not_supported` at submit (ADR-021) | integration | PASS | api::chat::tests::vision_request_without_capable_backend_returns_400; api::errors::statuses_and_retry_after (400 mapping) |
 | API | image request routes to backend with unset capability (user caveat) | integration | PASS | api::chat::tests::vision_request_reaches_unrestricted_backend |
+| Config | ordered `endpoints` list: priority order, mixed plain/detailed forms, per-address auth override + backend-level inheritance (ADR-023) | unit | PASS | config::tests::endpoints_list_parses_with_priority_order, endpoint_auth_inherits_backend_authorization |
+| Config | `endpoint`+`endpoints` together, missing address, invalid URL in list, per-address control chars rejected (ADR-023) | unit | PASS | config::tests::endpoint_and_endpoints_together_rejected, missing_all_endpoints_rejected, invalid_url_in_endpoints_rejected, endpoint_authorization_control_chars_rejected |
+| Routing | per-address health: a dead high-priority address does not take the backend down; active = first healthy (ADR-023) | unit | PASS | monitor::tests::per_address_health_and_active_endpoint |
+| Routing | snapshot exposes the active address (`active_base_url`) (ADR-023) | unit | PASS | scheduler::tests::snapshot_reports_active_base_url |
+| Proxy | connection failure fails over to the next address before commit; dispatch starts from the monitor's active address (ADR-023) | integration | PASS | api::chat::tests::chat_fails_over_to_next_endpoint_on_connect_failure, chat_dispatches_to_monitor_active_endpoint |

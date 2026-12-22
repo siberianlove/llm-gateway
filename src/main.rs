@@ -133,12 +133,12 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
     );
     let (scheduler_handle, scheduler_join) = scheduler::spawn(
         config.clone(),
-        states,
+        states.clone(),
         shutdown.clone(),
         Duration::from_millis(100),
     );
 
-    let app_state = api::AppState::new(config.clone(), scheduler_handle);
+    let app_state = api::AppState::new(config.clone(), scheduler_handle, states);
     let app = Router::new()
         .route("/healthz", get(healthz))
         .merge(api::router(app_state))

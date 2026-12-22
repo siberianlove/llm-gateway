@@ -193,7 +193,7 @@ function renderNodes(container, detailed) {
       ${list.map((b) => {
         const cfg = backendCfg(b.backend_id);
         return `<tr><td class="mono">${esc(b.backend_id)}</td>
-          <td class="mono">${esc(cfg.endpoint || "—")}</td>
+          <td class="mono">${esc(b.active_base_url || (cfg.endpoints || []).join(", ") || "—")}</td>
           <td>${esc(cfg.model_family || "—")} ${esc(b.quantization || "")}</td>
           <td>${b.quality_rank}</td>
           <td><span class="badge ${b.health}">${healthLabel(b.health)}</span></td>

@@ -61,15 +61,51 @@ pub struct SlotsObservation {
 #[derive(Debug, Clone)]
 pub struct NodeState {
     pub backend_id: String,
+    /// Aggregate health (ADR-023): `Healthy` while at least one address is
+    /// healthy; `Unavailable` only when every address is unavailable.
     pub health: NodeHealth,
+    /// Per-address health, in the same order as `BackendConfig::endpoints`
+    /// (ADR-023). Empty until the first probe of the backend.
+    pub endpoints: Vec<EndpointState>,
+    /// Index of the active address: the first healthy one in priority
+    /// order (ADR-023). `None` when no address is healthy or the backend
+    /// was never probed.
+    pub active_endpoint: Option<usize>,
     pub last_checked_at: Option<SystemTime>,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
     pub last_error: Option<String>,
+    /// Latency of the most recent successful probe of the *active* address
+    /// (ADR-023): the path requests actually take.
     pub probe_latency: Option<Duration>,
     pub latency_samples: VecDeque<Duration>,
     pub slots: Option<SlotsObservation>,
     pub metrics: BTreeMap<String, f64>,
+}
+
+/// Per-address health (ADR-023). One entry per configured address, kept in
+/// the same order as `BackendConfig::endpoints`. Failure/recovery thresholds
+/// apply per address; the aggregate `NodeState::health` is derived from
+/// these.
+#[derive(Debug, Clone)]
+pub struct EndpointState {
+    pub health: NodeHealth,
+    pub consecutive_failures: u32,
+    pub consecutive_successes: u32,
+    pub last_error: Option<String>,
+    pub probe_latency: Option<Duration>,
+}
+
+impl Default for EndpointState {
+    fn default() -> Self {
+        Self {
+            health: NodeHealth::Unknown,
+            consecutive_failures: 0,
+            consecutive_successes: 0,
+            last_error: None,
+            probe_latency: None,
+        }
+    }
 }
 
 impl NodeState {
@@ -77,6 +113,8 @@ impl NodeState {
         Self {
             backend_id: backend_id.to_string(),
             health: NodeHealth::Unknown,
+            endpoints: Vec::new(),
+            active_endpoint: None,
             last_checked_at: None,
             consecutive_failures: 0,
             consecutive_successes: 0,
@@ -122,6 +160,18 @@ impl NodeStates {
         self.inner.lock().await.get(id).cloned()
     }
 
+    /// The monitor's active address for a backend (ADR-023): the first
+    /// healthy address in priority order. `None` when the backend has no
+    /// healthy address or was never probed — dispatch then falls back to
+    /// the highest-priority address (index 0).
+    pub async fn active_endpoint(&self, id: &str) -> Option<usize> {
+        self.inner
+            .lock()
+            .await
+            .get(id)
+            .and_then(|s| s.active_endpoint)
+    }
+
     /// Test hook: force a health state without running the monitor loop
     /// (used by scheduler tests to simulate node recovery/failure).
     #[cfg(test)]
@@ -129,6 +179,23 @@ impl NodeStates {
         let mut guard = self.inner.lock().await;
         if let Some(state) = guard.get_mut(id) {
             state.health = health;
+            state.last_checked_at = Some(SystemTime::now());
+        }
+    }
+
+    /// Test hook: force health and active address (ADR-023) without
+    /// running the monitor loop.
+    #[cfg(test)]
+    pub(crate) async fn force_health_active(
+        &self,
+        id: &str,
+        health: NodeHealth,
+        active: Option<usize>,
+    ) {
+        let mut guard = self.inner.lock().await;
+        if let Some(state) = guard.get_mut(id) {
+            state.health = health;
+            state.active_endpoint = active;
             state.last_checked_at = Some(SystemTime::now());
         }
     }
@@ -207,81 +274,141 @@ fn target_interval(targets: &[MonitorTarget]) -> Duration {
         .unwrap_or(Duration::from_secs(10))
 }
 
-/// GET with the backend's configured `Authorization` header applied (ADR-019),
-/// if any. Invalid values are skipped by `auth_header_value` (never logged).
+/// GET with the address's effective `Authorization` header applied
+/// (ADR-019/ADR-023), if any. Invalid values are skipped by
+/// `auth_header_value` (never logged).
 fn get_authed(
     http: &reqwest::Client,
-    backend: &BackendConfig,
+    authorization: Option<&str>,
     url: &str,
 ) -> reqwest::RequestBuilder {
     let req = http.get(url);
-    match crate::backend::auth_header_value(backend.authorization.as_deref()) {
+    match crate::backend::auth_header_value(authorization) {
         Some(hv) => req.header(reqwest::header::AUTHORIZATION, hv),
         None => req,
     }
 }
 
 /// Probe a single backend once and update its state. Exposed for tests.
+///
+/// ADR-023: every address of the backend is probed, in priority order.
+/// Health is tracked per address; the aggregate is derived: healthy while
+/// at least one address is healthy, unavailable only when every address is
+/// unavailable. The active address is the first (highest-priority) healthy
+/// one; `/slots` and `/metrics` observations come from it.
 pub async fn probe_once(http: &reqwest::Client, backend: &BackendConfig, states: &NodeStates) {
     if !backend.enabled {
         return;
     }
-    let url = format!("{}{}", backend.base_url(), backend.health.path);
-    let started = SystemTime::now();
-    let result = tokio::time::timeout(
-        backend.health.probe_timeout,
-        get_authed(http, backend, &url).send(),
-    )
-    .await;
-
     let mut state = states
         .get(&backend.id)
         .await
         .unwrap_or_else(|| NodeState::new(&backend.id));
     state.last_checked_at = Some(SystemTime::now());
+    // Keep per-address state in sync with the configured address list
+    // (grow only; counters persist across probe cycles).
+    state
+        .endpoints
+        .resize(backend.endpoint_count(), EndpointState::default());
 
-    match result {
-        Ok(Ok(resp)) if resp.status().is_success() => {
-            let latency = started.elapsed().unwrap_or_default();
+    for (idx, ep) in backend.endpoints.iter().enumerate() {
+        let url = format!("{}{}", backend.base_url_at(idx), backend.health.path);
+        let started = SystemTime::now();
+        let result = tokio::time::timeout(
+            backend.health.probe_timeout,
+            get_authed(http, ep.authorization.as_deref(), &url).send(),
+        )
+        .await;
+
+        let es = &mut state.endpoints[idx];
+        match result {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let latency = started.elapsed().unwrap_or_default();
+                es.consecutive_failures = 0;
+                es.consecutive_successes += 1;
+                es.probe_latency = Some(latency);
+                es.last_error = None;
+                if es.consecutive_successes >= backend.health.recovery_threshold {
+                    es.health = NodeHealth::Healthy;
+                }
+            }
+            Ok(Ok(resp)) => {
+                // Non-success status (e.g. 503 while loading).
+                es.consecutive_successes = 0;
+                es.consecutive_failures += 1;
+                es.last_error = Some(format!("health returned {}", resp.status()));
+                if es.consecutive_failures >= backend.health.failure_threshold {
+                    es.health = NodeHealth::Unavailable;
+                }
+            }
+            Ok(Err(e)) => {
+                es.consecutive_successes = 0;
+                es.consecutive_failures += 1;
+                es.last_error = Some(classify_probe_err(&e));
+                if es.consecutive_failures >= backend.health.failure_threshold {
+                    es.health = NodeHealth::Unavailable;
+                }
+            }
+            Err(_) => {
+                // Probe timeout.
+                es.consecutive_successes = 0;
+                es.consecutive_failures += 1;
+                es.last_error = Some(format!(
+                    "probe timeout after {:?}",
+                    backend.health.probe_timeout
+                ));
+                if es.consecutive_failures >= backend.health.failure_threshold {
+                    es.health = NodeHealth::Unavailable;
+                }
+            }
+        }
+    }
+
+    // ADR-023 aggregate: the active address is the first healthy one in
+    // priority order. A backend is Unavailable only when every address is
+    // unavailable; while any address has not yet crossed its failure
+    // threshold the aggregate stays Unknown (not dispatchable).
+    let active = state
+        .endpoints
+        .iter()
+        .position(|e| e.health == NodeHealth::Healthy);
+    state.active_endpoint = active;
+    match active {
+        Some(idx) => {
+            let es = &state.endpoints[idx];
             state.consecutive_failures = 0;
             state.consecutive_successes += 1;
-            state.probe_latency = Some(latency);
-            push_bounded(&mut state.latency_samples, latency, MAX_LATENCY_SAMPLES);
             state.last_error = None;
-            if state.consecutive_successes >= backend.health.recovery_threshold {
-                state.health = NodeHealth::Healthy;
+            // Aggregate latency tracks the active address so the balanced
+            // policy scores the path requests actually take.
+            state.probe_latency = es.probe_latency;
+            if let Some(l) = es.probe_latency {
+                push_bounded(&mut state.latency_samples, l, MAX_LATENCY_SAMPLES);
             }
-            // Optional observations — failures here are ignored.
-            observe_optional(http, backend, &mut state).await;
+            state.health = NodeHealth::Healthy;
+            // Optional observations come from the active address only;
+            // failures here are ignored.
+            observe_optional(http, backend, idx, &mut state).await;
         }
-        Ok(Ok(resp)) => {
-            // Non-success status (e.g. 503 while loading).
+        None => {
             state.consecutive_successes = 0;
+            // Drives the monitor's probe backoff while the backend is down.
             state.consecutive_failures += 1;
-            state.last_error = Some(format!("health returned {}", resp.status()));
-            if state.consecutive_failures >= backend.health.failure_threshold {
-                state.health = NodeHealth::Unavailable;
-            }
-        }
-        Ok(Err(e)) => {
-            state.consecutive_successes = 0;
-            state.consecutive_failures += 1;
-            state.last_error = Some(classify_probe_err(&e));
-            if state.consecutive_failures >= backend.health.failure_threshold {
-                state.health = NodeHealth::Unavailable;
-            }
-        }
-        Err(_) => {
-            // Probe timeout.
-            state.consecutive_successes = 0;
-            state.consecutive_failures += 1;
-            state.last_error = Some(format!(
-                "probe timeout after {:?}",
-                backend.health.probe_timeout
-            ));
-            if state.consecutive_failures >= backend.health.failure_threshold {
-                state.health = NodeHealth::Unavailable;
-            }
+            state.last_error = state
+                .endpoints
+                .iter()
+                .find(|e| e.health == NodeHealth::Unavailable)
+                .and_then(|e| e.last_error.clone());
+            let all_unavailable = !state.endpoints.is_empty()
+                && state
+                    .endpoints
+                    .iter()
+                    .all(|e| e.health == NodeHealth::Unavailable);
+            state.health = if all_unavailable {
+                NodeHealth::Unavailable
+            } else {
+                NodeHealth::Unknown
+            };
         }
     }
     states.set(&backend.id, state).await;
@@ -297,13 +424,21 @@ fn classify_probe_err(e: &reqwest::Error) -> String {
     }
 }
 
-/// Fetch optional `/slots` and `/metrics`. Never changes health.
-async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state: &mut NodeState) {
+/// Fetch optional `/slots` and `/metrics` from the active address
+/// (ADR-023). Never changes health.
+async fn observe_optional(
+    http: &reqwest::Client,
+    backend: &BackendConfig,
+    active: usize,
+    state: &mut NodeState,
+) {
+    let base = backend.base_url_at(active);
+    let auth = backend.auth_at(active);
     if let Some(path) = &backend.slots_path {
-        let url = format!("{}{}", backend.base_url(), path);
+        let url = format!("{base}{path}");
         match tokio::time::timeout(
             backend.health.probe_timeout,
-            get_authed(http, backend, &url).send(),
+            get_authed(http, auth, &url).send(),
         )
         .await
         {
@@ -328,10 +463,10 @@ async fn observe_optional(http: &reqwest::Client, backend: &BackendConfig, state
         }
     }
     if let Some(path) = &backend.metrics_path {
-        let url = format!("{}{}", backend.base_url(), path);
+        let url = format!("{base}{path}");
         match tokio::time::timeout(
             backend.health.probe_timeout,
-            get_authed(http, backend, &url).send(),
+            get_authed(http, auth, &url).send(),
         )
         .await
         {
@@ -436,7 +571,7 @@ pub fn spawn_with_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::HealthConfig;
+    use crate::config::{EndpointConfig, HealthConfig};
     use crate::testutil::spawn_mock;
     use axum::Router;
     use axum::routing::get;
@@ -447,7 +582,10 @@ mod tests {
     fn backend_with(port: u16, id: &str) -> BackendConfig {
         BackendConfig {
             id: id.to_string(),
-            endpoint: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            endpoints: vec![EndpointConfig {
+                url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+                authorization: None,
+            }],
             model_family: None,
             backend_model: id.to_string(),
             quantization: None,
@@ -465,7 +603,6 @@ mod tests {
             metrics_path: Some("/metrics".into()),
             use_slots_for_capacity: false,
             multimodal: None,
-            authorization: None,
         }
     }
 
@@ -501,14 +638,14 @@ mod tests {
         );
         let addr = spawn_mock(app).await;
         let mut backend = backend_with(addr.port(), "n1");
-        backend.authorization = Some("Bearer probe-token".into());
+        backend.endpoints[0].authorization = Some("Bearer probe-token".into());
         let states = NodeStates::new(&["n1".to_string()]);
         let http = reqwest::Client::new();
         probe_once(&http, &backend, &states).await;
         assert_eq!(states.get("n1").await.unwrap().health, NodeHealth::Healthy);
 
         // Without the header the same endpoint rejects -> not healthy.
-        backend.authorization = None;
+        backend.endpoints[0].authorization = None;
         let states2 = NodeStates::new(&["n1".to_string()]);
         probe_once(&http, &backend, &states2).await;
         assert_ne!(states2.get("n1").await.unwrap().health, NodeHealth::Healthy);
@@ -760,5 +897,111 @@ mod tests {
 
         cancel.cancel();
         handle.await.unwrap();
+    }
+
+    /// ADR-023: health is tracked per address. The aggregate stays healthy
+    /// while any address is healthy, and the active address is the first
+    /// healthy one in priority order; the backend is unavailable only when
+    /// every address is unavailable.
+    #[tokio::test]
+    async fn per_address_health_and_active_endpoint() {
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let addr = spawn_mock(app).await;
+        // Two addresses: a dead one first (higher priority), a live second.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut backend = backend_with(addr.port(), "n1");
+        backend.endpoints.insert(
+            0,
+            EndpointConfig {
+                url: url::Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap(),
+                authorization: None,
+            },
+        );
+        let states = NodeStates::new(&["n1".to_string()]);
+        let http = reqwest::Client::new();
+        probe_once(&http, &backend, &states).await;
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(s.health, NodeHealth::Healthy);
+        assert_eq!(
+            s.active_endpoint,
+            Some(1),
+            "first healthy address in priority order must be active"
+        );
+        // The dead address must not have been marked healthy.
+        assert_ne!(s.endpoints[0].health, NodeHealth::Healthy);
+
+        // Both addresses down -> backend Unavailable (ADR-023 rule 2).
+        let dead2 = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut b2 = backend_with(addr.port(), "n1");
+        b2.endpoints = vec![
+            EndpointConfig {
+                url: url::Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap(),
+                authorization: None,
+            },
+            EndpointConfig {
+                url: url::Url::parse(&format!("http://127.0.0.1:{dead2}")).unwrap(),
+                authorization: None,
+            },
+        ];
+        let states2 = NodeStates::new(&["n1".to_string()]);
+        probe_once(&http, &b2, &states2).await;
+        assert_eq!(
+            states2.get("n1").await.unwrap().health,
+            NodeHealth::Unknown,
+            "failure_threshold not reached yet"
+        );
+        probe_once(&http, &b2, &states2).await;
+        let s2 = states2.get("n1").await.unwrap();
+        assert_eq!(s2.health, NodeHealth::Unavailable);
+        assert_eq!(s2.active_endpoint, None);
+    }
+
+    /// ADR-023: `/slots` and `/metrics` are observed from the active
+    /// address only — the highest-priority healthy one.
+    #[tokio::test]
+    async fn optional_observations_use_active_address() {
+        // Address 0 (priority): /health only. Address 1: /health + /slots
+        // + /metrics. If observations came from address 1, they would be
+        // captured; the active address is 0, so nothing is captured.
+        let app0 = Router::new().route("/health", get(|| async { "ok" }));
+        let a0 = spawn_mock(app0).await;
+        let app1 = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/slots",
+                get(|| async { r#"[{"id":0,"is_processing":false}]"# }),
+            )
+            .route("/metrics", get(|| async { "llama:test_metric 7\n" }));
+        let a1 = spawn_mock(app1).await;
+        let backend = BackendConfig {
+            endpoints: vec![
+                EndpointConfig {
+                    url: url::Url::parse(&format!("http://127.0.0.1:{}", a0.port())).unwrap(),
+                    authorization: None,
+                },
+                EndpointConfig {
+                    url: url::Url::parse(&format!("http://127.0.0.1:{}", a1.port())).unwrap(),
+                    authorization: None,
+                },
+            ],
+            ..backend_with(a0.port(), "n1")
+        };
+        let states = NodeStates::new(&["n1".to_string()]);
+        let http = reqwest::Client::new();
+        probe_once(&http, &backend, &states).await;
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(s.health, NodeHealth::Healthy);
+        assert_eq!(s.active_endpoint, Some(0));
+        assert!(
+            s.slots.is_none(),
+            "observations must come from the active address (no /slots there)"
+        );
+        assert!(s.metrics.is_empty());
     }
 }
