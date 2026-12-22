@@ -5,7 +5,7 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19), active-request visibility (Session 20)
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19), active-request visibility (Session 20), v0.3.2 patch release (Session 21)
 - Last updated: `2026-12-22 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
@@ -64,7 +64,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`None — v0.3.1 released and attested (WORK_LOG Session 16): run 50849111578 green first try (no rerun), all 6 archives attestation-verified, checksums OK, binary reports 0.3.1. Next candidate work: deferred context-window routing (needs user go-ahead) or GPG signing (declined for now).`
+`None — v0.3.2 released and attested (WORK_LOG Session 21): run 51110515411 green, all 6 archives attestation-verified, checksums OK, binary reports 0.3.2. Carries ADR-023 (multi-address failover) + ADR-024 (pre-dispatch occupancy check) + active-request visibility + dashboard hash tabs. Next candidate work: deferred context-window routing (needs user go-ahead) or GPG signing (declined for now).`
 
 ## Risks / assumptions to verify
 

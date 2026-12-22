@@ -874,3 +874,32 @@ phase + confirmed decision.
 
 **Next action:** commit (user decides separately or bundled); optional
 0.3.2 patch release now carries ADR-023 + ADR-024 + this.
+
+## Session 21 — v0.3.2 patch release (2026-12-22)
+
+**Task (user):** «Да, сделай релиз.» — cut the deferred patch release
+carrying ADR-023 (multi-address failover), ADR-024 (pre-dispatch occupancy
+check), active-request visibility, and dashboard hash tabs.
+
+**Release:**
+
+- Bump `version` 0.3.1 → 0.3.2 in `Cargo.toml`; `cargo check` refreshed
+  `Cargo.lock` (release builds use `--locked`). Commit `9001d4d`
+  `chore: bump version to 0.3.2` → lightweight tag `v0.3.2` → pushed
+  (`15b0d5d..9001d4d main`, `[new tag] v0.3.2`).
+- Pre-tag gates: `cargo check --locked --all-targets` clean (0 errors),
+  `cargo test` 152 passed / 0 failed.
+- CI run `51110515411` green (build ×6 platforms + GitHub release + Sigstore
+  attestations). Release published 2026-12-22T16:41:12Z.
+
+**Verification:**
+
+- All 6 archives downloaded to scratch; `shasum -a 256 -c SHA256SUMS.txt`
+  → all 6 OK.
+- `gh attestation verify` on all 6 assets → verified (exit 0, no errors).
+- `llm-gateway --version` (macos-aarch64) → `llm-gateway 0.3.2`.
+
+**Release URL:** https://github.com/siberianlove/llm-gateway/releases/tag/v0.3.2
+
+**Next action:** none — v0.3.2 is live. Candidate next work: deferred
+context-window routing (needs user go-ahead) or GPG signing (declined).
