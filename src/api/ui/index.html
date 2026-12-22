@@ -72,6 +72,7 @@
   <button data-view="overview" class="active">Overview</button>
   <button data-view="nodes">Nodes</button>
   <button data-view="queue">Queue</button>
+  <button data-view="active">Active</button>
   <button data-view="activity">Activity</button>
   <button data-view="profiles">Profiles</button>
 </nav>
@@ -87,6 +88,8 @@
     </div>
     <h2>Nodes</h2>
     <div id="ov-nodes" class="grid"></div>
+    <h2>Active requests</h2>
+    <div id="ov-active"></div>
     <h2>Queue</h2>
     <div id="ov-queue"></div>
   </section>
@@ -99,6 +102,11 @@
   <section id="view-queue" class="view">
     <h2>Global queue</h2>
     <div id="queue-table"></div>
+  </section>
+
+  <section id="view-active" class="view">
+    <h2>Active requests</h2>
+    <div id="active-table"></div>
   </section>
 
   <section id="view-activity" class="view">
@@ -217,6 +225,18 @@ function reasonLabel(r) {
   return { no_capacity: "all nodes busy", no_eligible_backend: "no eligible node", session_busy: "same chat active", quality_wait: "waiting for better model" }[r] || r;
 }
 
+function activeTable(rows) {
+  if (!rows.length) return '<div class="empty">No active requests.</div>';
+  return `<table><tr><th>Request</th><th>Backend</th><th>Profile</th><th>Session</th><th>Running</th><th>Stream</th></tr>
+    ${rows.map((a) => `<tr><td class="mono">${shortId(a.request_id)}</td><td class="mono">${esc(a.backend)}</td>
+      <td>${esc(a.profile)}</td><td class="mono">${esc(a.session_label || "—")}</td>
+      <td>${fmtMs(a.running_ms)}</td><td>${a.stream ? "yes" : "no"}</td></tr>`).join("")}</table>`;
+}
+function renderActive() {
+  const rows = (statusData && statusData.active_requests) || [];
+  $("active-table").innerHTML = activeTable(rows);
+}
+
 function renderActivity() {
   const rows = (statusData && statusData.recent) || [];
   if (!rows.length) { $("activity-table").innerHTML = '<div class="empty">No activity yet.</div>'; return; }
@@ -268,9 +288,11 @@ function render() {
   } else { banner.style.display = "none"; }
 
   renderNodes($("ov-nodes"), false);
+  $("ov-active").innerHTML = activeTable(((s.active_requests) || []).slice(0, 5));
   $("ov-queue").innerHTML = queueTable(((s.queue) || []).slice(0, 5));
   renderNodes($("nodes-table"), true);
   $("queue-table").innerHTML = queueTable((s.queue) || []);
+  renderActive();
   renderActivity();
   renderProfiles();
 }
@@ -291,7 +313,7 @@ async function refresh() {
 
 // Tab switching — the active tab is mirrored into the URL hash (#nodes,
 // #queue, ...) so a reload (or a shared link) reopens the same tab.
-const VIEWS = ["overview", "nodes", "queue", "activity", "profiles"];
+const VIEWS = ["overview", "nodes", "queue", "active", "activity", "profiles"];
 function showView(view, syncHash) {
   if (!VIEWS.includes(view)) view = "overview"; // unknown/empty hash -> default
   document.querySelectorAll("nav button").forEach(

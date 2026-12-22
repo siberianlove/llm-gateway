@@ -5,7 +5,7 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19)
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19), active-request visibility (Session 20)
 - Last updated: `2026-12-22 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
@@ -26,6 +26,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 - Empty `/slots` (ADR-022): an empty array = no observation → capacity falls back to the quota; lazy backends (e.g. Strata with the engine unloaded) still get their first request instead of deadlocking at zero capacity.
 - Multi-address backends (ADR-023): ordered `endpoints` list per backend (plain or detailed with per-address `authorization`/`authorization_env` overriding the backend-level value, ADR-019 inheritance); strict priority — active address = first healthy, failover to the next address on connection failure before any byte reaches the client; backend unavailable only when every address is down; `/slots`+`/metrics` from the active address; active address shown in UI/admin status, never in Prometheus; affinity stays at backend-id level.
 - Pre-dispatch occupancy check (ADR-024): opt-in per-backend `check_slots_before_dispatch` (requires `slots_path` + `use_slots_for_capacity`) re-reads `/slots` right before sending — a backend busy with external work is not dispatched to (assignment yielded, request re-queued avoiding it); reservation-aware formula; fed-back observations prevent yield/resubmit hot loops; fails open on any check error.
+- Active-request visibility (Session 20): the scheduler snapshot carries `active_requests` (per in-flight request: id, backend, profile, redacted session label, running/total ms, stream flag); `/admin/status` exposes it and the dashboard has an Active tab + Overview preview — in-flight requests are no longer only inferable from the `1/1` node counter.
 - Release hygiene (Session 14): published v0.1.0/v0.2.0 bodies filled (changelog + embedded checksums); future releases get auto-generated notes (`scripts/release-notes.sh`) and Sigstore build provenance attestations (`actions/attest@v4`) — repo is public, so attestations work on Free plans.
 
 ## Current phase result

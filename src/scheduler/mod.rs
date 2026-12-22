@@ -30,8 +30,9 @@ use tracing::{debug, info, warn};
 use crate::config::{BackendConfig, GatewayConfig};
 use crate::monitor::{NodeHealth, NodeState, NodeStates};
 use crate::types::{
-    ActivityEntry, ActivityRing, BackendId, BackendInfo, Completion, ProfileId, QueuedRequest,
-    RejectReason, RequestId, RequestState, SessionKey, Snapshot, SubmitEvent, WaitReason,
+    ActiveInfo, ActivityEntry, ActivityRing, BackendId, BackendInfo, Completion, ProfileId,
+    QueuedRequest, RejectReason, RequestId, RequestState, SessionKey, Snapshot, SubmitEvent,
+    WaitReason,
 };
 
 use affinity::AffinityMap;
@@ -80,6 +81,8 @@ struct AssignedInfo {
     session: Option<SessionKey>,
     submitted_at: Instant,
     assigned_at: Instant,
+    /// Whether the client asked for an SSE stream (dashboard display).
+    stream: bool,
 }
 
 struct Scheduler {
@@ -234,6 +237,7 @@ impl Scheduler {
                 session: req.session.clone(),
                 submitted_at: req.submitted_at,
                 assigned_at: Instant::now(),
+                stream: req.stream,
             },
         );
         if let Some(session) = &req.session {
@@ -567,6 +571,7 @@ impl Scheduler {
                     session: entry.req.session.clone(),
                     submitted_at: entry.req.submitted_at,
                     assigned_at,
+                    stream: entry.req.stream,
                 },
             );
             if let Some(session) = &entry.req.session {
@@ -582,6 +587,23 @@ impl Scheduler {
     }
 
     fn snapshot(&mut self) -> Snapshot {
+        let now = Instant::now();
+        // In-flight requests (dashboard "Active" view). Ordered by request
+        // id: HashMap iteration order would make the table jump around.
+        let mut active_requests: Vec<ActiveInfo> = self
+            .assigned
+            .iter()
+            .map(|(id, info)| ActiveInfo {
+                request_id: *id,
+                profile: info.profile.clone(),
+                backend: info.backend.clone(),
+                session_label: info.session.as_deref().map(affinity::redacted_label),
+                running_ms: now.duration_since(info.assigned_at).as_millis() as u64,
+                age_ms: now.duration_since(info.submitted_at).as_millis() as u64,
+                stream: info.stream,
+            })
+            .collect();
+        active_requests.sort_by_key(|a| a.request_id);
         let backends = self
             .config
             .backends
@@ -600,7 +622,8 @@ impl Scheduler {
             active: self.active_total(),
             queued: self.queue.len(),
             backends,
-            queue: self.queue.infos(Instant::now()),
+            active_requests,
+            queue: self.queue.infos(now),
             recent: self.activity.entries().clone(),
         }
     }
@@ -1443,6 +1466,67 @@ mod tests {
             event(&mut rx2).await,
             SubmitEvent::AcceptedAssigned { .. }
         ));
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// The snapshot lists in-flight requests (id/backend/profile/session
+    /// label/stream) for the dashboard "Active" view, and drops them on
+    /// completion. Raw session ids never appear (keyed labels only).
+    #[tokio::test]
+    async fn snapshot_lists_active_requests() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+
+        // One assigned request (stream, session sA) + one queued.
+        let mut rx = h.submit(Box::new(QueuedRequest {
+            id: 7,
+            profile: "p1".to_string(),
+            session: Some("sA".to_string()),
+            submitted_at: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            stream: true,
+            body: Arc::new(serde_json::json!({"model": "p1"})),
+            priority: 0,
+            avoid: Vec::new(),
+            requires_vision: false,
+            reply: None,
+        }));
+        assert!(matches!(
+            event(&mut rx).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let mut rx2 = h.submit(test_request(8, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+
+        let snap = h.snapshot().await;
+        assert_eq!(
+            snap.active_requests.len(),
+            1,
+            "only the in-flight request is listed"
+        );
+        let a = &snap.active_requests[0];
+        assert_eq!(a.request_id, 7);
+        assert_eq!(a.backend, "b1");
+        assert_eq!(a.profile, "p1");
+        assert!(a.stream, "stream flag must be carried through");
+        let label = a.session_label.as_deref().unwrap();
+        assert_eq!(label, affinity::redacted_label("sA"));
+        assert_ne!(label, "sA", "raw session ids must not leak");
+
+        // Completion drops it from the active list; the queued request is
+        // then dispatched, so exactly the other one is listed now.
+        h.complete(7, Completion::Ok);
+        let snap = h.snapshot().await;
+        assert_eq!(snap.active_requests.len(), 1);
+        assert_eq!(snap.active_requests[0].request_id, 8);
         h.shutdown();
         sd.cancel();
         let _ = join.await;

@@ -824,3 +824,53 @@ alternative (shorter `probe_interval_secs`): «Давай ADR-024, реализ�
 **Next action:** optional — live-stand check of the flag on the pc90/crbc
 stand (busy-slot scenario, expect JIT deferral to crbc), and the deferred
 0.3.2 patch release (now carrying ADR-023 + ADR-024).
+
+## Session 20 — active-request visibility (2026-12-22)
+
+**Task (user):** «Активный запрос нигде не видно, можно понять что такой
+запрос есть только по 1/1 на карточке node.» — in-flight requests were only
+inferable from the per-node `active / max_parallel` counter: the snapshot
+carried the queue (waiting) and the activity ring (terminal states), but no
+list of what is currently running.
+
+**Change:**
+
+- `types.rs`: new `ActiveInfo { request_id, profile, backend,
+  session_label, running_ms, age_ms, stream }`; `Snapshot.active_requests:
+  Vec<ActiveInfo>`. Same redaction contract as `QueueInfo`/`ActivityEntry`
+  (keyed labels only, never raw session ids).
+- `scheduler/mod.rs`: `AssignedInfo` carries `stream`; `snapshot()` builds
+  `active_requests` from the `assigned` map (sorted by request id for stable
+  rendering), `running_ms` from `assigned_at`, `age_ms` from `submitted_at`.
+  Read-only — invariant 9 (snapshots never reserve/release) untouched.
+- `api/admin.rs`: `/admin/status` now includes `active_requests` (the
+  handler builds its JSON explicitly, so the field had to be added there —
+  caught by the extended integration test).
+- `api/ui/index.html`: new **Active** tab (`#active`, in `VIEWS` so the URL
+  hash works) with Request/Backend/Profile/Session/Running/Stream columns;
+  Overview gained an "Active requests" preview (top 5) between the stat cards
+  and the node grid. Prometheus labels untouched (ADR-023 §5).
+
+**Verification:**
+
+- New unit test `scheduler::tests::snapshot_lists_active_requests` —
+  assigned request listed with backend/profile/stream/redacted label; after
+  completion the queued request is the listed one (state transition visible).
+- Extended `api::admin::tests::admin_status_matches_scheduler_under_load` —
+  under load the running request appears in `active_requests`; raw session
+  id never leaks.
+- Extended `api::ui::tests::dashboard_served_at_ui_and_root` — served HTML
+  contains the Active view.
+- `cargo fmt` + `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo test` → **152 passed / 0 failed**.
+- Live demo (scratch stand :18099 + slow mock holding a slot 8 s):
+  `/admin/status` showed the in-flight request (`active_requests` with
+  redacted label `d6c103cb82`, `running_ms` counting up); browser check of
+  `/ui#active` rendered the row live (request 15, b1, 7 s) and the Overview
+  preview matched. Stand torn down (graceful drain).
+
+**Docs:** TEST_MATRIX +3 rows; ACCEPTANCE A-31 PASS; PROJECT_STATE current
+phase + confirmed decision.
+
+**Next action:** commit (user decides separately or bundled); optional
+0.3.2 patch release now carries ADR-023 + ADR-024 + this.

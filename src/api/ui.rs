@@ -127,6 +127,9 @@ mod tests {
             let body = resp.text().await.unwrap();
             assert!(body.contains("Rust LLM Gateway"));
             assert!(body.contains("/admin/status"));
+            // Active-requests view (in-flight visibility) must be present.
+            assert!(body.contains("view-active"));
+            assert!(body.contains("active_requests"));
         }
     }
 

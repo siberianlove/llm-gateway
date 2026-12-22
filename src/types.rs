@@ -163,6 +163,23 @@ pub struct QueueInfo {
     pub time_left_ms: u64,
 }
 
+/// Read-only view of a currently assigned (in-flight) request for
+/// admin/dashboard snapshots. Never contains prompt bodies or raw session
+/// ids (only redacted labels — same contract as `ActivityEntry`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveInfo {
+    pub request_id: RequestId,
+    pub profile: ProfileId,
+    pub backend: BackendId,
+    pub session_label: Option<String>,
+    /// Time since the request was assigned to its backend.
+    pub running_ms: u64,
+    /// Total time since submission (queue wait + running).
+    pub age_ms: u64,
+    /// Whether the client asked for an SSE stream.
+    pub stream: bool,
+}
+
 /// Read-only per-backend view for admin/dashboard snapshots.
 #[derive(Debug, Clone, Serialize)]
 pub struct BackendInfo {
@@ -186,6 +203,8 @@ pub struct Snapshot {
     pub active: usize,
     pub queued: usize,
     pub backends: Vec<BackendInfo>,
+    /// Currently assigned (in-flight) requests, ordered by request id.
+    pub active_requests: Vec<ActiveInfo>,
     pub queue: Vec<QueueInfo>,
     pub recent: VecDeque<ActivityEntry>,
 }

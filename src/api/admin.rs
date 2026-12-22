@@ -94,6 +94,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "active": snap.active,
         "queued": snap.queued,
         "backends": snap.backends,
+        "active_requests": snap.active_requests,
         "queue": snap.queue,
         "recent": snap.recent,
     });
@@ -534,6 +535,14 @@ mod tests {
         // session label (no raw session ids — invariant).
         let queue = v["queue"].as_array().unwrap();
         assert_eq!(queue.len(), 1);
+        // The in-flight request must be visible in the active list too
+        // (dashboard "Active" view); same redaction contract.
+        let active = v["active_requests"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "the running request must be listed");
+        assert_eq!(active[0]["backend"].as_str(), Some("b1"));
+        assert_eq!(active[0]["profile"].as_str(), Some("p1"));
+        let label = active[0]["session_label"].as_str().unwrap();
+        assert_ne!(label, "sA", "raw session ids must not leak");
         let _ = (t1, t2);
     }
 
