@@ -903,3 +903,229 @@ check), active-request visibility, and dashboard hash tabs.
 
 **Next action:** none — v0.3.2 is live. Candidate next work: deferred
 context-window routing (needs user go-ahead) or GPG signing (declined).
+
+## Session 22 — Activity metrics + human-readable uptime (2026-12-22)
+
+**Task (user):** «На вкладке активности мне не хватает скорости prefill, decode,
+того как давно был запрос, сколько был промпт и сколько сгенерировано токенов.
+А uptime в правом верхнем углу нужно выводить не только в минутах, но и в
+часах, днях.»
+
+**Source of data:** verified live against the real backend
+(`192.168.36.90:8180`, profile `qwen4-35b`): llama.cpp reports
+`usage.{prompt,completion}_tokens` and `timings.{prompt,predicted}_per_second`
+(prefill/decode tok/s) in the non-stream body AND in the terminal SSE frame
+when the client sends `stream_options.include_usage` (Hermes does). The
+gateway extracts them as a side channel; it never fabricates values.
+
+**Changes:**
+
+- `types.rs`: new `RequestMetrics` (prompt_tokens / completion_tokens /
+  prefill_tps / decode_tps, all `Option`); `ActivityEntry` gains `metrics`
+  and `#[serde(skip)] finished_at: Instant`; new `ActivityInfo`
+  (`#[serde(flatten)] entry` + `finished_ago_ms`); `Snapshot.recent` →
+  `VecDeque<ActivityInfo>`.
+- `backend.rs`: `metrics_from_response()` reads `usage`/`timings` from a
+  parsed response; new `UsageProbe` — bounded observational SSE line scanner
+  that captures the terminal usage frame without touching forwarded bytes
+  (passthrough invariant of ADR-007/010 untouched; stream is not buffered).
+- `scheduler/mod.rs`: `SchedulerCommand::Complete` carries `metrics`;
+  `handle_complete` stores them with `finished_at`; cancelled/timed-out
+  entries carry none; `snapshot()` computes `finished_ago_ms` from the
+  stored instant. `SchedulerHandle::complete()` keeps its signature
+  (delegates with `None`); new `complete_with_metrics()`.
+- `api/chat.rs`: non-stream success path extracts metrics from the parsed
+  body; `StreamGuard` feeds the probe per chunk and reports the captured
+  metrics on clean end. New mock `sse_usage_app()`; `echo_app` gains
+  `timings`. Two integration tests assert the metrics through the served
+  `/admin/status` JSON (endpoint-contract guard).
+- `api/ui/index.html`: Activity table gains Age / Prompt / Compl. /
+  Prefill / Decode columns (`—` when the backend reported nothing); new
+  `fmtUptime` (header: `Nd Nh Nm` → `Nh Nm` → `Mmm ss` → `Ns`), `fmtAgo`,
+  `fmtTps`.
+- Prometheus labels untouched (ADR-023 §5); session labels stay redacted;
+  no secrets added anywhere.
+
+**Verification:**
+
+- `cargo fmt` clean; `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo test` **157 passed / 0 failed** (152 + 5 new: 2 backend unit,
+  1 scheduler unit, 2 chat integration; ui shell test extended).
+- Live demo on `127.0.0.1:18099` (scratch config from the live
+  `gateway-lan.yaml`, real backend `pc90`):
+  - non-stream: `recent[0].metrics = {prompt_tokens: 28,
+    completion_tokens: 42, prefill_tps: 12.9, decode_tps: 17.1}`,
+    `finished_ago_ms: 1150`;
+  - stream with `include_usage`: 47 frames passed through, last `data:
+    [DONE]`, usage frame delivered to the client unchanged; activity
+    metrics `{26, 45, prefill 16.3, decode 24.0}`.
+
+**Next action:** none — commit/release at the user's discretion.
+
+## Session 23 — Dashboard shows real backend slot occupancy (2026-12-22)
+
+**Task (user):** «я указываю slots_path: "/upstream/model/slots" и этот эндпоинт
+отдает [llama.cpp /slots с `is_processing: true`], но все равно не отображается
+что модель занята работой».
+
+**Diagnosis:** the `/slots` observation was fetched and already enforced
+(ADR-020 capacity ceiling in `policy::observed_free`), but it was never
+*exposed*: `BackendInfo` carried only the gateway's own reservations
+(`active`/`max_parallel`), so a node busy with external work rendered as
+idle `0/N` on the dashboard. Display gap, not a parsing gap — the tolerant
+parser counts `is_processing: true` correctly (verified against the user's
+exact payload shape).
+
+**Changes:**
+
+- `types.rs`: `BackendInfo` gains `slots_busy: Option<usize>` /
+  `slots_total: Option<usize>` — the backend's real occupancy including
+  work that did not come through this gateway. `None` without a valid
+  observation (flag off / no `slots_path` / malformed body / empty array —
+  ADR-022: missing never fabricates "0/N").
+- `scheduler/mod.rs`: the snapshot's monitor-attach loop (where health and
+  `active_base_url` are attached) also attaches `counts` from
+  `NodeState::slots`. New test `snapshot_reports_slot_occupancy`
+  (no observation -> `None`; busy observation -> `Some(1)/Some(1)`).
+- `api/ui/index.html`: Nodes table gains a **Slots busy / total** column;
+  Overview/compact node cards gain a `slots: N / M` line; a red `BUSY`
+  badge (`.badge.busy`, new CSS) appears when busy > 0. `/admin/status`
+  picks the fields up automatically (same `backends` array).
+- Prometheus untouched (ADR-023 §5 — display fields only).
+
+**Verification:**
+
+- `cargo fmt` clean; `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo test` **158 passed / 0 failed** (+1 new scheduler test; ui shell
+  test extended with `slots_busy` / column-header asserts).
+- Live demo on `:18099` against a loopback mock whose `/slots` returns the
+  user's shape (`[{"id":0,...,"is_processing":true}]`), config copied from
+  the live `gateway-lan.yaml`:
+  - `/admin/status`: `slots_busy=1 slots_total=1` for both backends;
+  - a chat request is **not** dispatched: it stays queued with reason
+    `no_capacity` for the whole observation window (ADR-020 ceiling);
+  - browser check of `/ui#nodes`: table column `1 / 1 BUSY` on both nodes,
+    Overview cards `slots: 1 / 1 BUSY`.
+
+**Operator notes (config, not code):**
+
+- Slot observations refresh every `health.probe_interval_secs` (default
+  10s) — the displayed occupancy can lag by up to one interval. For a
+  dispatch-tight window, `check_slots_before_dispatch: true` (ADR-024)
+  re-reads `/slots` right before sending; detection of a *freed* slot still
+  lags by at most one interval (documented ADR-024 residual limitation).
+- A `/slots` probe to llama-swap autoloads an unloaded model (graceful:
+  probe timeout -> quota fallback, ADR-022).
+
+**Next action:** none — commit/release at the user's discretion.
+
+## Session 24 — External slot occupancy + `probe_slots_interval` opt-out (2026-12-23)
+
+**Request (user):**
+
+1. The node card should say *how much* of the node is busy with work that
+   did not come through this gateway: one slot, several, or all.
+2. A per-backend switch to disable the interval `/slots` probes: when the
+   backend unloads idle models by TTL (llama-swap), the periodic probe
+   would autoload the model on every probe and defeat the TTL.
+
+**Changes:**
+
+- `config.rs`: new per-backend flag `probe_slots_interval` (default
+  `true`; `RawBackend` + `BackendConfig` + parse mapping). `false` skips
+  the periodic `/slots` poll; `/health` and `/metrics` polling is
+  unaffected. The dispatch-time JIT read (ADR-024) is unaffected — it
+  fires only when a request is actually routed to the backend, so an idle
+  model stays unloaded.
+- `monitor.rs`: `observe_optional` gates the `/slots` poll on the flag.
+  When off, any previous observation (e.g. JIT-fed, ADR-024) stays until
+  replaced — the monitor never fabricates or clears slot data. New test
+  `interval_slots_probe_disabled_skips_slots` (health + metrics still
+  probed, `/slots` untouched).
+- `types.rs`: `BackendInfo.slots_busy_external: Option<usize>` — observed
+  busy slots minus the gateway's own in-flight reservations, clamped at
+  zero. Display estimate only (the observation can lag the live
+  reservation count); never a scheduling input (invariant 9).
+- `scheduler/mod.rs`: the snapshot attach computes
+  `slots_busy_external = counts.busy.saturating_sub(bi.active)`;
+  `snapshot_reports_slot_occupancy` extended: external=1 with no gateway
+  work, 0 while a gateway request holds the slot, back to 1 after
+  completion.
+- `ui/index.html`: `slotsCell` distinguishes external occupancy — red
+  `EXT: 1 SLOT BUSY` / `EXT: N SLOTS BUSY` / `EXT: ALL N SLOTS BUSY`
+  badges (tooltip: work that did not come through this gateway) vs blue
+  `BUSY (OURS)` (`.badge.ours`, new CSS) when every busy slot is the
+  gateway's own; `—` without a valid observation (ADR-022).
+- `examples/gateway.yaml`: `probe_slots_interval` documented next to
+  `check_slots_before_dispatch` (TTL/unload rationale, ADR-022 fallback).
+- All 8 `BackendConfig` test literals updated; `ui.rs` shell test asserts
+  `slots_busy_external`.
+
+**Verification:**
+
+- `cargo fmt` clean; `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo test` **160 passed / 0 failed** (+2 new: config flag parsing,
+  monitor interval skip; occupancy test extended).
+- Live demo (loopback mock `/slots` = the user's single busy-slot shape,
+  config derived from `gateway-lan.yaml`):
+  - flag on: `/admin/status` `slots_busy=1 slots_total=1
+    slots_busy_external=1` for both backends; browser `/ui#nodes` renders
+    `1 / 1 EXT: ALL 1 SLOT BUSY` on both Overview cards and table rows.
+  - flag off (`probe_slots_interval: false`): the mock's `/slots` hit
+    counter stayed unchanged for 13+ s (interval poll skipped), health
+    stayed ONLINE, `/admin/status` slot fields `None`, browser renders
+    `slots: —`.
+
+**Design notes:**
+
+- `slots_busy_external = busy - gateway_active` is a display heuristic:
+  the `/slots` observation can be up to `probe_interval_secs` stale
+  relative to live reservations; the clamp prevents negative values. It
+  never feeds back into the policy (invariant 9: snapshots never
+  reserve/release).
+- The flag is per-backend because TTL unloading is a property of a
+  specific backend (llama-swap), not of the fleet.
+- `check_slots_before_dispatch` (ADR-024) intentionally keeps reading
+  `/slots` at dispatch time even when interval probing is off: that read
+  coincides with the moment a request needs the backend, so it cannot
+  keep an idle model loaded beyond the request itself.
+
+**Next action:** none — commit/release at the user's discretion.
+
+## Session 25 — Two-color occupancy bar; Nodes table keeps one capacity column (2026-12-23)
+
+**Request (user):** the badge display ("EXT: N SLOTS BUSY" / "BUSY (OURS)")
+looks ugly. External work should be visible only on the load bar in a
+different color (blue = our work, yellow = external), and the Nodes table
+should carry a single ACTIVE / FREE / CAP column instead of a separate
+slots column.
+
+**Changes:**
+
+- `ui/index.html`:
+  - the card bar is now two segments: blue = the gateway's own in-flight
+    requests, yellow (`--yellow`, `.bar > .ext`) = `slots_busy_external`;
+    denominator `slots_total` when a valid observation exists, else the
+    `max_parallel` fallback (blue only, external unknown). The number next
+    to the bar: `busy / total` with an observation, `active / max_parallel`
+    without. The "slots: ..." row and the EXT/BUSY badges are gone.
+  - Nodes table: "Active / cap" + "Slots busy / total" replaced by three
+    columns "Active" / "Free" / "Cap" — free/cap are slot-based when
+    observed (free = total - busy), else capacity-based (free =
+    max_parallel - active).
+  - dropped the now-unused `.badge.busy` / `.badge.ours` CSS and
+    `slotsCell`.
+- `ui.rs`: shell asserts updated ("Active" / "Free" / "Cap" header columns
+  replace "Slots busy / total"; `slots_busy` / `slots_busy_external` are
+  still referenced by the JS).
+
+**Verification:**
+
+- `cargo fmt` / `cargo clippy -D warnings` clean; `cargo test` **160/160**.
+- Live stand (6 backends, two requests held in flight): `mixed` card shows
+  blue + yellow segments together (2/3); `extall` fully yellow (1/1);
+  `extpartial` yellow 2/3; `ours` blue 1/2; `free` / `noflag` empty. Table
+  shows ACTIVE / FREE / CAP (e.g. `mixed 1 / 1 / 3`, `extall 0 / 0 / 1`,
+  `noflag 0 / 2 / 2` fallback).
+
+**Next action:** none — commit/release at the user's discretion.
