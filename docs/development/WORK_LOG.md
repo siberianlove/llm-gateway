@@ -1092,7 +1092,7 @@ exact payload shape).
 
 **Next action:** none — commit/release at the user's discretion.
 
-## Session 25 — Two-color occupancy bar; Nodes table keeps one capacity column (2026-12-23)
+## Session 25 — Two-color occupancy bar; Nodes table Active / Free / Cap columns (2026-12-23)
 
 **Request (user):** the badge display ("EXT: N SLOTS BUSY" / "BUSY (OURS)")
 looks ugly. External work should be visible only on the load bar in a
@@ -1129,3 +1129,35 @@ slots column.
   `noflag 0 / 2 / 2` fallback).
 
 **Next action:** none — commit/release at the user's discretion.
+
+## Session 26 — Commit split + v0.3.3 release (2026-12-23)
+
+**Request (user):** push the pending work as separate commits per change,
+then cut a release.
+
+**Commits (pushed `9001d4d..e5f9ca9`):**
+
+- `e8c1a43` feat: activity request metrics + human-readable uptime (Session 22)
+- `c23135e` feat: backend slot occupancy in scheduler snapshots (Sessions 23-24, data layer)
+- `565d7ef` feat(config): probe_slots_interval opt-out for interval /slots probes (Session 24)
+- `65ae83b` feat(ui): two-color slot occupancy bar + Active/Free/Cap columns (Sessions 23+25)
+- `78fd47c` docs: sessions 22-25 — work log, acceptance, test matrix
+- `e5f9ca9` chore: bump version to 0.3.3
+
+Hunk-level split (60 hunks across 15 files, each hunk assigned to exactly
+one commit). Verified: the summed diff `43c816c..HEAD` equals the
+pre-split tree (+978/-53, 15 files), and `cargo check --all-targets`
+passes on every code commit (C1-C4 checked individually via checkout).
+
+**Release:** tag `v0.3.3` -> CI run `51256963424`. Attempt 1 failed:
+`build (macos-aarch64)` was cancelled after ~15 min queued for a macOS ARM
+runner (0 steps executed; runner-pool congestion — the same platform built
+in 2m16s for v0.3.2 after a 5-min queue wait). Re-ran the failed job
+(attempt 2) -> green.
+
+**Verification:** 6 assets + `SHA256SUMS.txt`; `shasum -a 256 -c` all OK;
+`gh attestation verify` OK for all 6 assets; extracted the macos-aarch64
+archive -> `llm-gateway 0.3.3`. Published 2026-12-23T06:03:58Z at
+`e5f9ca9`.
+
+**Next action:** none — v0.3.3 released and verified.
