@@ -30,9 +30,9 @@ use tracing::{debug, info, warn};
 use crate::config::{BackendConfig, GatewayConfig};
 use crate::monitor::{NodeHealth, NodeState, NodeStates};
 use crate::types::{
-    ActiveInfo, ActivityEntry, ActivityRing, BackendId, BackendInfo, Completion, ProfileId,
-    QueuedRequest, RejectReason, RequestId, RequestState, SessionKey, Snapshot, SubmitEvent,
-    WaitReason,
+    ActiveInfo, ActivityEntry, ActivityInfo, ActivityRing, BackendId, BackendInfo, Completion,
+    ProfileId, QueuedRequest, RejectReason, RequestId, RequestMetrics, RequestState, SessionKey,
+    Snapshot, SubmitEvent, WaitReason,
 };
 
 use affinity::AffinityMap;
@@ -52,10 +52,12 @@ pub enum SchedulerCommand {
     /// `req.reply` exactly once.
     Submit(Box<QueuedRequest>),
     /// Report the terminal result of an assigned upstream call. Releases the
-    /// reservation exactly once; duplicate calls are ignored.
+    /// reservation exactly once; duplicate calls are ignored. `metrics`
+    /// carries backend-reported usage/speed data (dashboard), when available.
     Complete {
         id: RequestId,
         completion: Completion,
+        metrics: Option<RequestMetrics>,
     },
     /// Client cancellation. Removes queued requests immediately; for
     /// assigned requests the reservation is released when the caller later
@@ -363,7 +365,12 @@ impl Scheduler {
         }
     }
 
-    async fn handle_complete(&mut self, id: RequestId, completion: Completion) {
+    async fn handle_complete(
+        &mut self,
+        id: RequestId,
+        completion: Completion,
+        metrics: Option<RequestMetrics>,
+    ) {
         // Exactly-once release: unknown id => already terminal, ignore.
         let Some(info) = self.release(id) else {
             debug!(
@@ -401,6 +408,8 @@ impl Scheduler {
                 .duration_since(info.submitted_at)
                 .as_millis() as u64,
             total_ms: now.duration_since(info.submitted_at).as_millis() as u64,
+            metrics,
+            finished_at: now,
         });
         debug!(request_id = id, ?state, "request completed");
 
@@ -438,6 +447,7 @@ impl Scheduler {
                 let _ = tx.send(SubmitEvent::Cancelled);
             }
             let age = entry.req.age();
+            let now = Instant::now();
             self.push_activity(ActivityEntry {
                 request_id: id,
                 profile: entry.req.profile.clone(),
@@ -446,6 +456,8 @@ impl Scheduler {
                 state: RequestState::Cancelled,
                 queued_ms: age.as_millis() as u64,
                 total_ms: age.as_millis() as u64,
+                metrics: None,
+                finished_at: now,
             });
             debug!(request_id = id, "queued request cancelled");
             return;
@@ -486,6 +498,8 @@ impl Scheduler {
             state: RequestState::TimedOut,
             queued_ms: now.duration_since(entry.enqueued_at).as_millis() as u64,
             total_ms: now.duration_since(entry.req.submitted_at).as_millis() as u64,
+            metrics: None,
+            finished_at: now,
         });
         warn!(request_id = entry.req.id, "queued request timed out");
     }
@@ -624,7 +638,18 @@ impl Scheduler {
             backends,
             active_requests,
             queue: self.queue.infos(now),
-            recent: self.activity.entries().clone(),
+            // Activity entries gain their finish age at snapshot time; the
+            // stored `finished_at` instant is not part of the JSON.
+            recent: self
+                .activity
+                .entries()
+                .iter()
+                .map(|entry| ActivityInfo {
+                    finished_ago_ms: now.saturating_duration_since(entry.finished_at).as_millis()
+                        as u64,
+                    entry: entry.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -648,7 +673,22 @@ impl SchedulerHandle {
     /// Report the terminal result of an assigned request (releases the
     /// reservation exactly once; duplicates are ignored).
     pub fn complete(&self, id: RequestId, completion: Completion) {
-        let _ = self.tx.send(SchedulerCommand::Complete { id, completion });
+        self.complete_with_metrics(id, completion, None);
+    }
+
+    /// Report the terminal result together with backend-reported
+    /// usage/speed metrics (dashboard activity ring).
+    pub fn complete_with_metrics(
+        &self,
+        id: RequestId,
+        completion: Completion,
+        metrics: Option<RequestMetrics>,
+    ) {
+        let _ = self.tx.send(SchedulerCommand::Complete {
+            id,
+            completion,
+            metrics,
+        });
     }
 
     pub fn cancel(&self, id: RequestId) {
@@ -697,8 +737,12 @@ pub fn spawn(
                     match cmd {
                         None => break,
                         Some(SchedulerCommand::Submit(req)) => sched.handle_submit(req).await,
-                        Some(SchedulerCommand::Complete { id, completion }) => {
-                            sched.handle_complete(id, completion).await;
+                        Some(SchedulerCommand::Complete {
+                            id,
+                            completion,
+                            metrics,
+                        }) => {
+                            sched.handle_complete(id, completion, metrics).await;
                         }
                         Some(SchedulerCommand::Cancel { id }) => sched.handle_cancel(id),
                         Some(SchedulerCommand::Yield { id }) => sched.handle_yield(id).await,
@@ -1527,6 +1571,54 @@ mod tests {
         let snap = h.snapshot().await;
         assert_eq!(snap.active_requests.len(), 1);
         assert_eq!(snap.active_requests[0].request_id, 8);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// `complete_with_metrics` records backend-reported metrics in the
+    /// activity entry; a plain `complete` records none. The snapshot exposes
+    /// the finish age computed from the stored instant.
+    #[tokio::test]
+    async fn complete_records_metrics_and_finish_age() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let metrics = RequestMetrics {
+            prompt_tokens: Some(27),
+            completion_tokens: Some(8),
+            prefill_tps: Some(10.77),
+            decode_tps: Some(9.13),
+        };
+        h.complete_with_metrics(1, Completion::Ok, Some(metrics));
+        let snap = h.snapshot().await;
+        let a = snap.recent.back().expect("activity entry");
+        assert_eq!(a.entry.request_id, 1);
+        assert_eq!(a.entry.metrics, Some(metrics));
+        assert!(a.finished_ago_ms < 5_000, "finish age computed");
+
+        // Plain complete() records no metrics (backends that report none).
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx2).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        h.complete(2, Completion::Ok);
+        let snap = h.snapshot().await;
+        let a = snap.recent.back().expect("activity entry");
+        assert_eq!(a.entry.request_id, 2);
+        assert_eq!(a.entry.metrics, None);
         h.shutdown();
         sd.cancel();
         let _ = join.await;

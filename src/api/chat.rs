@@ -38,11 +38,11 @@ use tracing::{debug, info, warn};
 
 use crate::api::AppState;
 use crate::api::errors::ApiErrorResponse;
+use crate::backend::{UsageProbe, metrics_from_response};
 use crate::error::{GatewayError, TimeoutKind};
 use crate::scheduler::SchedulerHandle;
 use crate::scheduler::affinity;
-use crate::types::Completion;
-use crate::types::{QueuedRequest, RequestId, SessionKey, SubmitEvent};
+use crate::types::{Completion, QueuedRequest, RequestId, SessionKey, SubmitEvent};
 
 /// ADR-024: short fixed timeout for the pre-dispatch `/slots` re-read
 /// (JIT occupancy check). Fail-open: a timeout dispatches as usual.
@@ -369,7 +369,17 @@ pub async fn chat_completions(
                 }
                 Ok(Ok(value)) => {
                     guard.finish();
-                    state.scheduler.complete(current_id, Completion::Ok);
+                    // Side-channel metrics for the dashboard activity ring; the
+                    // response body itself is forwarded unchanged.
+                    let metrics = metrics_from_response(&value);
+                    let metrics = if metrics.is_empty() {
+                        None
+                    } else {
+                        Some(metrics)
+                    };
+                    state
+                        .scheduler
+                        .complete_with_metrics(current_id, Completion::Ok, metrics);
                     return (StatusCode::OK, Json(value)).into_response();
                 }
                 Ok(Err(e)) => {
@@ -744,12 +754,17 @@ impl Drop for RequestGuard {
 /// Wraps the upstream SSE byte stream so the terminal result is reported
 /// exactly once: `Ok` on clean end, `Err` on mid-stream failure, `Cancelled`
 /// when the client disconnects (stream dropped before the end).
+///
+/// A [`UsageProbe`] observes the bytes purely as a side channel: it captures
+/// the terminal usage frame (when the client requested `include_usage`) for
+/// the dashboard activity ring. The forwarded bytes are unchanged.
 struct StreamGuard<S> {
     inner: S,
     scheduler: SchedulerHandle,
     id: RequestId,
     token: CancellationToken,
     done: bool,
+    probe: UsageProbe,
 }
 
 impl<S> StreamGuard<S> {
@@ -760,6 +775,7 @@ impl<S> StreamGuard<S> {
             id,
             token,
             done: false,
+            probe: UsageProbe::new(),
         }
     }
 }
@@ -773,7 +789,10 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         match this.inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
+            Poll::Ready(Some(Ok(b))) => {
+                this.probe.feed(&b);
+                Poll::Ready(Some(Ok(b)))
+            }
             Poll::Ready(Some(Err(e))) => {
                 // Upstream failed mid-stream: terminate the downstream
                 // stream. Never retry after commit (ADR-009, skill rule).
@@ -786,7 +805,9 @@ where
             Poll::Ready(None) => {
                 // Upstream finished cleanly (after `data: [DONE]`).
                 this.done = true;
-                this.scheduler.complete(this.id, Completion::Ok);
+                let metrics = this.probe.metrics();
+                this.scheduler
+                    .complete_with_metrics(this.id, Completion::Ok, metrics);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -915,7 +936,7 @@ mod tests {
         (format!("http://{addr}"), handle, token)
     }
 
-    /// Mock upstream: non-streaming echo with a usage field.
+    /// Mock upstream: non-streaming echo with usage + timings fields.
     fn echo_app() -> axum::Router {
         async fn echo(Json(body): Json<Value>) -> Json<Value> {
             Json(json!({
@@ -927,7 +948,8 @@ mod tests {
                     "message": {"role": "assistant", "content": "pong"},
                     "finish_reason": "stop"
                 }],
-                "usage": {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
+                "usage": {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8},
+                "timings": {"prompt_per_second": 10.5, "predicted_per_second": 42.25}
             }))
         }
         axum::Router::new().route("/v1/chat/completions", axum::routing::post(echo))
@@ -948,6 +970,23 @@ mod tests {
         axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse))
     }
 
+    /// Mock upstream: SSE stream ending with a llama.cpp-style terminal
+    /// usage frame (what a backend sends when the client requested
+    /// `stream_options.include_usage`).
+    fn sse_usage_app() -> axum::Router {
+        async fn sse() -> Response {
+            let frames = "data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\n\
+                          data: {\"choices\":[],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":8,\"total_tokens\":35},\"timings\":{\"prompt_per_second\":10.77,\"predicted_per_second\":9.13}}\n\n\
+                          data: [DONE]\n\n";
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(frames))
+                .unwrap()
+        }
+        axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse))
+    }
+
     fn chat_body(model: &str, stream: bool) -> String {
         json!({
             "model": model,
@@ -955,6 +994,31 @@ mod tests {
             "stream": stream
         })
         .to_string()
+    }
+
+    /// Poll `/admin/status` until the activity ring has at least one entry
+    /// (the completion is delivered to the actor asynchronously).
+    async fn wait_status_with_activity(base: &str) -> Value {
+        let client = reqwest::Client::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let v: Value = client
+                .get(format!("{base}/admin/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["recent"].as_array().is_some_and(|r| !r.is_empty()) {
+                return v;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "activity entry never appeared"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// ADR-021: structural vision scan (pure helper, no HTTP involved).
@@ -1212,6 +1276,73 @@ mod tests {
         assert!(body.contains("data: {"));
         assert!(body.contains("data: [DONE]"));
         assert_eq!(body.matches("data: ").count(), 3);
+        token.cancel();
+    }
+
+    /// Dashboard metrics: a non-stream response's usage/timings are captured
+    /// into the activity ring and served by `/admin/status`; the client body
+    /// itself is unchanged.
+    #[tokio::test]
+    async fn chat_non_stream_records_metrics_in_activity() {
+        let up = spawn_mock(echo_app()).await;
+        let cfg = config_with(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 1)],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", false)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        // Passthrough intact.
+        assert_eq!(v["usage"]["total_tokens"], 8);
+
+        let st = wait_status_with_activity(&base).await;
+        let m = &st["recent"][0]["metrics"];
+        assert_eq!(m["prompt_tokens"], 7);
+        assert_eq!(m["completion_tokens"], 1);
+        assert!((m["prefill_tps"].as_f64().unwrap() - 10.5).abs() < 1e-9);
+        assert!((m["decode_tps"].as_f64().unwrap() - 42.25).abs() < 1e-9);
+        assert!(st["recent"][0]["finished_ago_ms"].is_number());
+        token.cancel();
+    }
+
+    /// Dashboard metrics for streams: the terminal usage frame is captured
+    /// by the observational probe while every frame still passes through
+    /// byte-for-byte ([DONE] included).
+    #[tokio::test]
+    async fn chat_stream_records_metrics_from_usage_frame() {
+        let up = spawn_mock(sse_usage_app()).await;
+        let cfg = config_with(
+            vec![backend_cfg("b1", format!("http://{up}"), 1, 1)],
+            vec![profile_cfg("p1", &["b1"], Strategy::Quality)],
+        );
+        let (base, _h, token) = spawn_gateway(cfg, &[("b1", NodeHealth::Healthy)]).await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::from_str::<Value>(&chat_body("p1", true)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        // Passthrough intact: content frame, usage frame, [DONE].
+        assert_eq!(body.matches("data: ").count(), 3);
+        assert!(body.contains("data: [DONE]"));
+        assert!(body.contains("\"prompt_per_second\":10.77"));
+
+        let st = wait_status_with_activity(&base).await;
+        let m = &st["recent"][0]["metrics"];
+        assert_eq!(m["prompt_tokens"], 27);
+        assert_eq!(m["completion_tokens"], 8);
+        assert!((m["prefill_tps"].as_f64().unwrap() - 10.77).abs() < 1e-9);
+        assert!((m["decode_tps"].as_f64().unwrap() - 9.13).abs() < 1e-9);
         token.cancel();
     }
 
@@ -1712,7 +1843,7 @@ mod tests {
         // The request completed on the alternate backend.
         let snap = h.snapshot().await;
         let last = snap.recent.back().expect("activity entry");
-        assert_eq!(last.backend.as_deref(), Some("b-free"));
+        assert_eq!(last.entry.backend.as_deref(), Some("b-free"));
         token.cancel();
     }
 

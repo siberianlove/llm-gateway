@@ -139,6 +139,30 @@ pub enum Completion {
     Cancelled,
 }
 
+/// Per-request usage/speed metrics reported by the backend. Every field
+/// is optional: not every backend reports usage/timings, and the gateway
+/// never fabricates values. Shapes (llama.cpp, verified against a live
+/// node): `usage.prompt_tokens`, `usage.completion_tokens`,
+/// `timings.prompt_per_second` (prefill), `timings.predicted_per_second`
+/// (decode). Streaming responses only carry the terminal usage frame when
+/// the client requested `stream_options.include_usage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct RequestMetrics {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    /// Prefill speed, tokens/sec.
+    pub prefill_tps: Option<f64>,
+    /// Decode (generation) speed, tokens/sec.
+    pub decode_tps: Option<f64>,
+}
+
+impl RequestMetrics {
+    /// True when the backend reported nothing at all (no usage, no timings).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Bounded recent-activity entry (dashboard/audit). Never contains prompt
 /// bodies or raw session ids (only redacted labels).
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +174,23 @@ pub struct ActivityEntry {
     pub state: RequestState,
     pub queued_ms: u64,
     pub total_ms: u64,
+    /// Backend-reported metrics, when the backend reported any.
+    pub metrics: Option<RequestMetrics>,
+    /// When the request reached a terminal state (server monotonic clock;
+    /// feeds `finished_ago_ms` in snapshots — never serialized).
+    #[serde(skip)]
+    pub finished_at: Instant,
+}
+
+/// Read-only view of a bounded activity entry for snapshots: the stored
+/// entry plus the server-computed age since it finished (same clock
+/// source as `ActiveInfo::running_ms`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivityInfo {
+    #[serde(flatten)]
+    pub entry: ActivityEntry,
+    /// Time since the request reached a terminal state.
+    pub finished_ago_ms: u64,
 }
 
 /// Read-only queue view for admin/dashboard snapshots.
@@ -206,7 +247,7 @@ pub struct Snapshot {
     /// Currently assigned (in-flight) requests, ordered by request id.
     pub active_requests: Vec<ActiveInfo>,
     pub queue: Vec<QueueInfo>,
-    pub recent: VecDeque<ActivityEntry>,
+    pub recent: VecDeque<ActivityInfo>,
 }
 
 /// Bounded capacity of the activity ring buffer.

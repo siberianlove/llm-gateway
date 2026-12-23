@@ -19,6 +19,7 @@ use tracing::warn;
 
 use crate::config::BackendConfig;
 use crate::error::GatewayError;
+use crate::types::RequestMetrics;
 
 pub const CHAT_PATH: &str = "/v1/chat/completions";
 const MAX_UPSTREAM_ERROR_SNIPPET: usize = 500;
@@ -40,6 +41,101 @@ impl UpstreamStream {
                 message: format!("stream interrupted: {}", short(&e.to_string())),
             })
         })
+    }
+}
+
+/// Extract usage/speed metrics from a parsed chat-completion response body
+/// (non-stream) or a terminal SSE frame (stream).
+///
+/// Reads `usage.{prompt,completion}_tokens` and llama.cpp's
+/// `timings.{prompt,predicted}_per_second` (prefill/decode tok/s). Missing
+/// pieces stay `None` — the gateway never fabricates values. Streaming
+/// responses only carry the terminal usage frame when the client requested
+/// `stream_options.include_usage` (Hermes does).
+pub fn metrics_from_response(v: &serde_json::Value) -> RequestMetrics {
+    RequestMetrics {
+        prompt_tokens: v
+            .pointer("/usage/prompt_tokens")
+            .and_then(serde_json::Value::as_u64),
+        completion_tokens: v
+            .pointer("/usage/completion_tokens")
+            .and_then(serde_json::Value::as_u64),
+        prefill_tps: v
+            .pointer("/timings/prompt_per_second")
+            .and_then(serde_json::Value::as_f64),
+        decode_tps: v
+            .pointer("/timings/predicted_per_second")
+            .and_then(serde_json::Value::as_f64),
+    }
+}
+
+/// Cap for the incomplete-line buffer of [`UsageProbe`]. Real usage frames
+/// are far below this; the cap only guards against a pathological upstream
+/// that never terminates a line.
+const PROBE_LINE_CAP: usize = 64 * 1024;
+
+/// Bounded, observational SSE scanner that captures the terminal usage
+/// frame of a streaming chat completion.
+///
+/// Purely a side channel: bytes are forwarded unchanged downstream (the
+/// passthrough invariant of ADR-007/010 is untouched), and the probe only
+/// buffers the current incomplete line. Once a usage frame is captured,
+/// scanning stops.
+#[derive(Debug, Default)]
+pub struct UsageProbe {
+    /// Incomplete line tail.
+    tail: Vec<u8>,
+    metrics: Option<RequestMetrics>,
+}
+
+impl UsageProbe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one downstream chunk. Never fails, never mutates the chunk.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        if self.metrics.is_some() {
+            return; // already captured; stop scanning
+        }
+        self.tail.extend_from_slice(chunk);
+        while let Some(nl) = self.tail.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.tail.drain(..=nl).collect();
+            self.scan_line(&line);
+            if self.metrics.is_some() {
+                self.tail.clear();
+                return;
+            }
+        }
+        if self.tail.len() > PROBE_LINE_CAP {
+            self.tail.clear(); // pathological line; skip it
+        }
+    }
+
+    fn scan_line(&mut self, line: &[u8]) {
+        // Cheap substring gate before any JSON parsing. SSE payloads are
+        // UTF-8 JSON; invalid UTF-8 is skipped (best-effort observation).
+        let Ok(text) = std::str::from_utf8(line) else {
+            return;
+        };
+        let Some(rest) = text.strip_prefix("data: ") else {
+            return;
+        };
+        if !rest.contains("\"usage\"") {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) else {
+            return;
+        };
+        let m = metrics_from_response(&v);
+        if !m.is_empty() {
+            self.metrics = Some(m);
+        }
+    }
+
+    /// Captured metrics, if the stream carried a usage frame.
+    pub fn metrics(&self) -> Option<RequestMetrics> {
+        self.metrics
     }
 }
 
@@ -466,5 +562,48 @@ mod tests {
         assert!(text.contains("data: {\"token\":1}"));
         assert!(text.contains("data: {\"token\":2}"));
         assert!(text.contains("data: [DONE]"));
+    }
+
+    /// Metrics extraction: llama.cpp shape (usage + timings), partial shapes,
+    /// and "nothing reported" -> empty.
+    #[test]
+    fn metrics_from_response_extracts_usage_and_timings() {
+        let v = serde_json::json!({
+            "usage": {"prompt_tokens": 27, "completion_tokens": 8},
+            "timings": {"prompt_per_second": 10.77, "predicted_per_second": 9.13}
+        });
+        let m = metrics_from_response(&v);
+        assert_eq!(m.prompt_tokens, Some(27));
+        assert_eq!(m.completion_tokens, Some(8));
+        assert_eq!(m.prefill_tps, Some(10.77));
+        assert_eq!(m.decode_tps, Some(9.13));
+        assert!(!m.is_empty());
+
+        // usage only: tokens present, speeds absent.
+        let m = metrics_from_response(&serde_json::json!({"usage": {"prompt_tokens": 3}}));
+        assert_eq!(m.prompt_tokens, Some(3));
+        assert_eq!(m.completion_tokens, None);
+        assert_eq!(m.prefill_tps, None);
+
+        // Nothing reported: empty (the caller records None).
+        let m = metrics_from_response(&serde_json::json!({"choices": []}));
+        assert!(m.is_empty());
+    }
+
+    /// UsageProbe: captures the terminal usage frame even when split across
+    /// chunks, ignores content frames, stops after capture.
+    #[test]
+    fn usage_probe_captures_split_usage_frame() {
+        let mut probe = UsageProbe::new();
+        probe.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\ndata: {\"choi");
+        assert_eq!(probe.metrics(), None, "content frames carry no usage");
+        // The usage frame arrives split across two chunks.
+        probe.feed(b"ces\":[],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":8},\"timings\":{\"prompt_per_second\":10.77,\"predicted_per_second\":9.13}}\n\n");
+        probe.feed(b"data: [DONE]\n\n");
+        let m = probe.metrics().expect("usage frame captured");
+        assert_eq!(m.prompt_tokens, Some(27));
+        assert_eq!(m.completion_tokens, Some(8));
+        assert_eq!(m.prefill_tps, Some(10.77));
+        assert_eq!(m.decode_tps, Some(9.13));
     }
 }

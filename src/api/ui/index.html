@@ -165,6 +165,37 @@ function fmtMs(ms) {
   if (s < 60) return s + "s";
   return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
 }
+
+// Human uptime for the header: seconds -> minutes -> hours -> days.
+function fmtUptime(secs) {
+  if (secs == null) return "—";
+  secs = Math.max(0, Math.floor(secs));
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return d + "d " + h + "h " + m + "m";
+  if (h > 0) return h + "h " + m + "m";
+  if (m > 0) return m + "m " + String(secs % 60).padStart(2, "0") + "s";
+  return secs + "s";
+}
+
+// How long ago a request finished ("5s ago", "3m ago", "2h ago", "1d ago").
+function fmtAgo(ms) {
+  if (ms == null) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s ago";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m ago";
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + "h ago";
+  return Math.floor(h / 24) + "d ago";
+}
+
+// Tokens/sec with one decimal; "—" when the backend reported nothing.
+function fmtTps(v) {
+  if (v == null) return "—";
+  return (Math.round(v * 10) / 10).toFixed(1);
+}
 function shortId(id) { return id ? String(id).slice(0, 8) : "—"; }
 function healthLabel(h) {
   return { healthy: "ONLINE", unavailable: "OFFLINE", disabled: "DISABLED", unknown: "UNKNOWN" }[h] || h.toUpperCase();
@@ -241,11 +272,14 @@ function renderActivity() {
   const rows = (statusData && statusData.recent) || [];
   if (!rows.length) { $("activity-table").innerHTML = '<div class="empty">No activity yet.</div>'; return; }
   $("activity-table").innerHTML = `<table>
-    <tr><th>Request</th><th>Profile</th><th>Backend</th><th>Session</th><th>State</th><th>Queued</th><th>Total</th></tr>
-    ${rows.map((a) => `<tr><td class="mono">${shortId(a.request_id)}</td><td>${esc(a.profile)}</td>
+    <tr><th>Request</th><th>Profile</th><th>Backend</th><th>Session</th><th>State</th><th>Age</th><th>Queued</th><th>Total</th><th>Prompt</th><th>Compl.</th><th>Prefill</th><th>Decode</th></tr>
+    ${rows.map((a) => { const m = a.metrics || {}; return `<tr><td class="mono">${shortId(a.request_id)}</td><td>${esc(a.profile)}</td>
       <td class="mono">${esc(a.backend || "—")}</td><td class="mono">${esc(a.session_label || "—")}</td>
       <td><span class="badge ${a.state}">${esc(a.state)}</span></td>
-      <td>${fmtMs(a.queued_ms)}</td><td>${fmtMs(a.total_ms)}</td></tr>`).join("")}</table>`;
+      <td>${fmtAgo(a.finished_ago_ms)}</td>
+      <td>${fmtMs(a.queued_ms)}</td><td>${fmtMs(a.total_ms)}</td>
+      <td class="mono">${m.prompt_tokens ?? "—"}</td><td class="mono">${m.completion_tokens ?? "—"}</td>
+      <td class="mono">${fmtTps(m.prefill_tps)}</td><td class="mono">${fmtTps(m.decode_tps)}</td></tr>`; }).join("")}</table>`;
 }
 
 function renderProfiles() {
@@ -275,7 +309,7 @@ function render() {
   const anyHealthy = backends.some((b) => b.health === "healthy");
   $("health-dot").className = "dot " + (backends.length === 0 ? "gray" : anyHealthy ? "green" : "red");
   const g = (s.gateway) || {};
-  $("meta").innerHTML = `v${esc(g.version || "?")} &middot; up ${fmtMs((g.uptime_secs || 0) * 1000)}<br>updated ${Math.max(0, Math.round((Date.now() - lastUpdate) / 1000))}s ago`;
+  $("meta").innerHTML = `v${esc(g.version || "?")} &middot; up ${fmtUptime(g.uptime_secs || 0)}<br>updated ${Math.max(0, Math.round((Date.now() - lastUpdate) / 1000))}s ago`;
 
   // All-nodes-unavailable banner (exit-gate requirement).
   const banner = $("banner");
