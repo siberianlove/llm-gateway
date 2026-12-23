@@ -235,6 +235,19 @@ pub struct BackendInfo {
     pub max_parallel: u32,
     pub quality_rank: u32,
     pub quantization: Option<String>,
+    /// Backend-reported slot occupancy from the latest `/slots` observation
+    /// (ADR-020): busy / total slots — the node's *real* occupancy,
+    /// including work that did not come through this gateway. `None` when
+    /// no valid observation exists (flag off, no `slots_path`, malformed or
+    /// empty body — ADR-022: an empty array is "no data", not "zero").
+    pub slots_busy: Option<usize>,
+    pub slots_total: Option<usize>,
+    /// Busy slots that are NOT this gateway's own work: the observed busy
+    /// count minus the gateway's in-flight reservations on the backend,
+    /// clamped at zero. `None` when there is no valid `/slots` observation.
+    /// Display estimate only — the observation can lag the live reservation
+    /// count — and never a scheduling input (architecture invariant 9).
+    pub slots_busy_external: Option<usize>,
 }
 
 /// One consistent, immutable snapshot for dashboard/admin reads. Snapshots

@@ -630,6 +630,10 @@ impl Scheduler {
                 max_parallel: b.max_parallel,
                 quality_rank: b.quality_rank,
                 quantization: b.quantization.clone(),
+                // Caller attaches the `/slots` observation (ADR-020).
+                slots_busy: None,
+                slots_total: None,
+                slots_busy_external: None,
             })
             .collect();
         Snapshot {
@@ -762,6 +766,26 @@ pub fn spawn(
                                             .find(|b| b.id == bi.backend_id)
                                             .map(|b| b.base_url_at(idx))
                                     });
+                                    // ADR-020: expose the backend's real slot
+                                    // occupancy (busy/total) so the dashboard
+                                    // shows work that did not come through
+                                    // this gateway. None without a valid
+                                    // observation (ADR-022: empty = no data).
+                                    if let Some(counts) =
+                                        st.slots.as_ref().and_then(|s| s.counts)
+                                    {
+                                        bi.slots_busy = Some(counts.busy);
+                                        bi.slots_total = Some(counts.total);
+                                        // Busy slots that are not this
+                                        // gateway's own: observed busy minus
+                                        // our in-flight reservations, clamped
+                                        // at zero. Display estimate only (the
+                                        // observation can lag the live
+                                        // reservation count), never a
+                                        // scheduling input (invariant 9).
+                                        bi.slots_busy_external =
+                                            Some(counts.busy.saturating_sub(bi.active));
+                                    }
                                 }
                             }
                             let _ = tx.send(snap);
@@ -815,7 +839,7 @@ mod tests {
     use crate::config::{
         AdminConfig, DefaultsConfig, EndpointConfig, HealthConfig, ServerConfig, Strategy,
     };
-    use crate::monitor::NodeHealth;
+    use crate::monitor::{NodeHealth, SlotCounts, SlotsObservation};
     use std::net::SocketAddr;
 
     fn backend_cfg(id: &str, max_parallel: u32, rank: u32) -> BackendConfig {
@@ -1431,6 +1455,79 @@ mod tests {
         assert_eq!(b2.health, NodeHealth::Unknown);
         assert_eq!(snap.active, 0);
         assert_eq!(snap.queued, 0);
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// ADR-020: the snapshot carries the backend's real `/slots` occupancy
+    /// (busy/total) so the dashboard shows work that did not come through
+    /// this gateway. Without a valid observation the fields stay `None`
+    /// (ADR-022: missing never fabricates data). `slots_busy_external` is
+    /// the busy count minus the gateway's own reservations: it drops to 0
+    /// while the gateway itself occupies a slot and returns once that work
+    /// finishes.
+    #[tokio::test]
+    async fn snapshot_reports_slot_occupancy() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 2, 1), backend_cfg("b2", 1, 2)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+
+        // No observation yet: no slot data (never "0/N").
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(b1.slots_busy, None);
+        assert_eq!(b1.slots_total, None);
+        assert_eq!(b1.slots_busy_external, None);
+
+        // b1's only slot is busy with external work (llama.cpp shape).
+        states
+            .update_slots(
+                "b1",
+                SlotsObservation {
+                    text: r#"[{"id":0,"is_processing":true}]"#.into(),
+                    counts: Some(SlotCounts { total: 1, busy: 1 }),
+                },
+            )
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(b1.slots_busy, Some(1));
+        assert_eq!(b1.slots_total, Some(1));
+        // No gateway work on b1: the busy slot is entirely external.
+        assert_eq!(b1.slots_busy_external, Some(1));
+        // b2 still has no observation.
+        let b2 = snap.backends.iter().find(|b| b.backend_id == "b2").unwrap();
+        assert_eq!(b2.slots_busy, None);
+
+        // A gateway request assigned to b1 accounts for the busy slot:
+        // external occupancy drops to zero, and returns after completion.
+        let mut rx = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(
+            b1.slots_busy_external,
+            Some(0),
+            "the gateway's own work is not external"
+        );
+        h.complete(1, Completion::Ok);
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(
+            b1.slots_busy_external,
+            Some(1),
+            "external occupancy returns once the gateway's work is done"
+        );
         h.shutdown();
         sd.cancel();
         let _ = join.await;
