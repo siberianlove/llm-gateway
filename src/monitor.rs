@@ -445,7 +445,14 @@ async fn observe_optional(
 ) {
     let base = backend.base_url_at(active);
     let auth = backend.auth_at(active);
-    if let Some(path) = &backend.slots_path {
+    // `probe_slots_interval: false` skips the periodic `/slots` poll
+    // entirely: backends that unload idle models by TTL (llama-swap) must
+    // not be autoloaded by the probe. Health and `/metrics` polling are
+    // unaffected, and a previous JIT-fed observation (ADR-024) stays until
+    // replaced — the monitor never fabricates or clears slot data here.
+    if backend.probe_slots_interval
+        && let Some(path) = &backend.slots_path
+    {
         let url = format!("{base}{path}");
         match tokio::time::timeout(
             backend.health.probe_timeout,
@@ -455,9 +462,10 @@ async fn observe_optional(
         {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
-                    // Parse the FULL body before truncation: `/slots` objects
-                    // carry large `params` blobs, so parsing a truncated body
-                    // would systematically fail (ADR-020).
+                    // Parse the FULL body before truncation: `/slots`
+                    // objects carry large `params` blobs, so parsing a
+                    // truncated body would systematically fail
+                    // (ADR-020).
                     let counts = parse_slot_counts(&text);
                     // Bound stored payload; raw JSON kept for display only.
                     let truncated: String = text.chars().take(2048).collect();
@@ -645,6 +653,7 @@ mod tests {
             metrics_path: Some("/metrics".into()),
             use_slots_for_capacity: false,
             check_slots_before_dispatch: false,
+            probe_slots_interval: true,
             multimodal: None,
         }
     }
@@ -809,6 +818,38 @@ mod tests {
         assert_eq!(slots.counts, Some(SlotCounts { total: 1, busy: 0 }));
         assert_eq!(s.metrics.get("llama:tokens_predicted_total"), Some(&42.0));
         assert_eq!(s.metrics.get("other"), Some(&1.5));
+    }
+
+    /// `probe_slots_interval: false`: the periodic probe skips `/slots`
+    /// entirely (a backend that unloads idle models by TTL must not be
+    /// autoloaded by the interval probe). `/health` and `/metrics` polling
+    /// are unaffected.
+    #[tokio::test]
+    async fn interval_slots_probe_disabled_skips_slots() {
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/slots",
+                get(|| async { r#"[{"id":0,"is_processing":true}]"# }),
+            )
+            .route("/metrics", get(|| async { "llama:test_metric 7\n" }));
+        let addr = spawn_mock(app).await;
+        let mut backend = backend_with(addr.port(), "n1");
+        backend.probe_slots_interval = false;
+        let states = NodeStates::new(&["n1".to_string()]);
+        let http = reqwest::Client::new();
+        probe_once(&http, &backend, &states).await;
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(s.health, NodeHealth::Healthy);
+        assert!(
+            s.slots.is_none(),
+            "interval /slots poll must be skipped when the flag is off"
+        );
+        assert_eq!(
+            s.metrics.get("llama:test_metric"),
+            Some(&7.0),
+            "metrics polling must be unaffected by the flag"
+        );
     }
 
     #[test]

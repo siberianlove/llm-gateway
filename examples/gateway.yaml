@@ -67,6 +67,17 @@ backends:
     # window without shortening the probe interval. Requires `slots_path`
     # and `use_slots_for_capacity`; fails open on any check error.
     # check_slots_before_dispatch: true
+    # Interval slot probes (default: on). When `false`, the periodic monitor
+    # stops polling this backend's `/slots` — `/health` and `/metrics`
+    # polling are unaffected. Use it when the backend unloads idle models
+    # by TTL (e.g. llama-swap): an interval `/slots` probe would autoload
+    # the model on every probe and defeat the TTL. Dispatch-time checks
+    # (`check_slots_before_dispatch`) are unaffected — they fire only when
+    # a request is actually routed, so an idle model stays unloaded. With
+    # this off (and no dispatch-time check) no slot observation exists:
+    # the capacity ceiling falls back to `max_parallel` and the dashboard
+    # shows "—" (ADR-022: missing never fabricates data).
+    # probe_slots_interval: false
     # ADR-021 (opt-out): multimodal capability declaration. Unset or `true`
     # = no restriction (image requests may route here); `false` marks a
     # text-only backend — image requests never go there. Capability is

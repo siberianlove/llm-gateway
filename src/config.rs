@@ -231,6 +231,19 @@ pub struct RawBackend {
     /// Default off.
     #[serde(default)]
     pub check_slots_before_dispatch: bool,
+    /// When false, the periodic monitor does not poll this backend's
+    /// `/slots`: only health and `/metrics` are probed on the interval.
+    /// Useful when the backend unloads idle models by TTL (e.g.
+    /// llama-swap): an interval `/slots` probe would autoload the model on
+    /// every probe and defeat the TTL. Dispatch-time reads
+    /// (`check_slots_before_dispatch`) are unaffected — they fire only
+    /// when a request is actually routed, so an idle model stays unloaded.
+    /// With this off (and no dispatch-time check), slot observations never
+    /// appear: the capacity ceiling falls back to `max_parallel` and the
+    /// dashboard shows no occupancy (ADR-022: missing never fabricates).
+    /// Default on.
+    #[serde(default = "default_true")]
+    pub probe_slots_interval: bool,
     /// ADR-021: multimodal capability declaration. `None` (unset) = no
     /// restriction — image requests may route here. `Some(false)` marks a
     /// text-only backend: image requests are never routed to it. `Some(true)`
@@ -385,6 +398,10 @@ pub struct BackendConfig {
     pub use_slots_for_capacity: bool,
     /// ADR-024: pre-dispatch occupancy check opt-in (default off). See RawBackend.
     pub check_slots_before_dispatch: bool,
+    /// Interval `/slots` polling opt-out (default on). See RawBackend:
+    /// `false` keeps TTL-unloaded models unloaded (the interval probe
+    /// would autoload them); dispatch-time reads are unaffected.
+    pub probe_slots_interval: bool,
     /// ADR-021: multimodal capability (`None` = unrestricted). See RawBackend.
     pub multimodal: Option<bool>,
 }
@@ -671,6 +688,7 @@ impl RawConfig {
                 metrics_path: rb.metrics_path.clone(),
                 use_slots_for_capacity: rb.use_slots_for_capacity,
                 check_slots_before_dispatch: rb.check_slots_before_dispatch,
+                probe_slots_interval: rb.probe_slots_interval,
                 multimodal: rb.multimodal,
             });
         }
@@ -949,6 +967,27 @@ profiles:
 "#;
         let cfg = parse(y).expect("flag must parse with deps");
         assert!(cfg.backends[0].check_slots_before_dispatch);
+    }
+
+    /// Interval slot probes default on; `probe_slots_interval: false` opts
+    /// out (TTL-unloaded backends: the interval `/slots` probe would
+    /// autoload the model on every probe and defeat the TTL).
+    #[test]
+    fn probe_slots_interval_defaults_on_and_opt_out_parses() {
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert!(
+            cfg.backends[0].probe_slots_interval,
+            "interval slot probes must default on"
+        );
+
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, probe_slots_interval: false}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("flag must parse");
+        assert!(!cfg.backends[0].probe_slots_interval);
     }
 
     #[test]
