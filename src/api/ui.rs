@@ -131,6 +131,17 @@ mod tests {
             // Active-requests view (in-flight visibility) must be present.
             assert!(body.contains("view-active"));
             assert!(body.contains("active_requests"));
+            // Activity metrics + human-readable uptime must be present.
+            assert!(body.contains("fmtUptime"));
+            assert!(body.contains("finished_ago_ms"));
+            assert!(body.contains("prefill_tps"));
+            // Backend slot occupancy (ADR-020) must be rendered: the
+            // two-color Overview bar and the Active / Free / Cap columns.
+            assert!(body.contains("slots_busy"));
+            assert!(body.contains("slots_busy_external"));
+            assert!(body.contains("<th>Active</th>"));
+            assert!(body.contains("<th>Free</th>"));
+            assert!(body.contains("<th>Cap</th>"));
         }
     }
 

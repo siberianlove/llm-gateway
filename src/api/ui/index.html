@@ -34,8 +34,9 @@
   .node .name { font-weight: 600; }
   .node .sub { color: var(--muted); font-size: 12px; }
   .node .load { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
-  .bar { flex: 1; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+  .bar { flex: 1; height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; display: flex; }
   .bar > div { height: 100%; background: var(--blue); }
+  .bar > .ext { background: var(--yellow); }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; border: 1px solid; }
   .badge.healthy { color: var(--green); border-color: var(--green); }
   .badge.unavailable { color: var(--red); border-color: var(--red); }
@@ -211,35 +212,60 @@ function backendCfg(id) {
 function renderNodes(container, detailed) {
   const list = (statusData && statusData.backends) || [];
   if (!list.length) { container.innerHTML = '<div class="empty">No backends configured.</div>'; return; }
-  container.innerHTML = list.map((b) => {
-    const cfg = backendCfg(b.backend_id);
-    const pct = b.max_parallel ? Math.min(100, Math.round((b.active / b.max_parallel) * 100)) : 0;
-    if (!detailed) {
+  // Backend-reported slot occupancy (ADR-020/ADR-022). The card's bar shows
+  // the node's real slot load in two colors: blue = this gateway's own
+  // in-flight requests, yellow = slots busy with work that did not come
+  // through this gateway (`slots_busy_external`). Without a valid
+  // observation the bar falls back to gateway capacity (active /
+  // max_parallel) and no external segment is drawn.
+  const slotView = (b) => {
+    const denom = b.slots_total ?? b.max_parallel;
+    const ours = denom ? Math.min(b.active, denom) : 0;
+    const ext = b.slots_busy_external != null && denom
+      ? Math.min(b.slots_busy_external, Math.max(0, denom - ours))
+      : 0;
+    const pct = (n) => (denom ? Math.round((n / denom) * 100) : 0);
+    const num = b.slots_total != null
+      ? `${b.slots_busy ?? 0} / ${b.slots_total}`
+      : `${b.active} / ${b.max_parallel}`;
+    return { ours: pct(ours), ext: pct(ext), num };
+  };
+  if (!detailed) {
+    container.innerHTML = list.map((b) => {
+      const cfg = backendCfg(b.backend_id);
+      const v = slotView(b);
       return `<div class="node">
         <div class="top"><span class="dot ${dotClass(b.health)}"></span>
           <span class="name">${esc(b.backend_id)}</span>
           <span class="badge ${b.health}">${healthLabel(b.health)}</span></div>
         <div class="sub">${esc(cfg.model_family || "")} ${esc(b.quantization || "")} &middot; rank ${b.quality_rank}</div>
-        <div class="load"><div class="bar"><div style="width:${pct}%"></div></div>
-          <span class="mono">${b.active} / ${b.max_parallel}</span></div>
+        <div class="load"><div class="bar" title="blue: this gateway's requests &middot; yellow: external work"><div style="width:${v.ours}%"></div><div class="ext" style="width:${v.ext}%"></div></div>
+          <span class="mono">${v.num}</span></div>
       </div>`;
-    }
-    return "";
-  }).join("");
-  if (detailed) {
-    container.innerHTML = `<table>
-      <tr><th>Node</th><th>Endpoint</th><th>Model / quant</th><th>Rank</th><th>Health</th><th>Active / cap</th><th>Enabled</th></tr>
-      ${list.map((b) => {
-        const cfg = backendCfg(b.backend_id);
-        return `<tr><td class="mono">${esc(b.backend_id)}</td>
-          <td class="mono">${esc(b.active_base_url || (cfg.endpoints || []).join(", ") || "—")}</td>
-          <td>${esc(cfg.model_family || "—")} ${esc(b.quantization || "")}</td>
-          <td>${b.quality_rank}</td>
-          <td><span class="badge ${b.health}">${healthLabel(b.health)}</span></td>
-          <td class="mono">${b.active} / ${b.max_parallel}</td>
-          <td>${cfg.enabled === false ? "no" : "yes"}</td></tr>`;
-      }).join("")}</table>`;
+    }).join("");
+    return;
   }
+  container.innerHTML = `<table>
+    <tr><th>Node</th><th>Endpoint</th><th>Model / quant</th><th>Rank</th><th>Health</th><th>Active</th><th>Free</th><th>Cap</th><th>Enabled</th></tr>
+    ${list.map((b) => {
+      const cfg = backendCfg(b.backend_id);
+      // Free / cap: the backend's slots when observed (free = total -
+      // busy, ADR-020), otherwise gateway capacity (free = max_parallel
+      // - active). External work is shown on the Overview bar only.
+      const cap = b.slots_total ?? b.max_parallel;
+      const free = b.slots_total != null
+        ? Math.max(0, b.slots_total - (b.slots_busy ?? 0))
+        : Math.max(0, b.max_parallel - b.active);
+      return `<tr><td class="mono">${esc(b.backend_id)}</td>
+        <td class="mono">${esc(b.active_base_url || (cfg.endpoints || []).join(", ") || "—")}</td>
+        <td>${esc(cfg.model_family || "—")} ${esc(b.quantization || "")}</td>
+        <td>${b.quality_rank}</td>
+        <td><span class="badge ${b.health}">${healthLabel(b.health)}</span></td>
+        <td class="mono">${b.active}</td>
+        <td class="mono">${free}</td>
+        <td class="mono">${cap}</td>
+        <td>${cfg.enabled === false ? "no" : "yes"}</td></tr>`;
+    }).join("")}</table>`;
 }
 function dotClass(h) {
   return { healthy: "green", unavailable: "red", disabled: "yellow", unknown: "gray" }[h] || "gray";
