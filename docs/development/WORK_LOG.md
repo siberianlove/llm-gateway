@@ -1161,3 +1161,69 @@ archive -> `llm-gateway 0.3.3`. Published 2026-12-23T06:03:58Z at
 `e5f9ca9`.
 
 **Next action:** none — v0.3.3 released and verified.
+
+## Session 27 — Yellow-bar accuracy fix + ADR-025 `max_parallel: auto` (2026-12-23)
+
+**Request (user):** fix the false yellow "external work" segment that
+flickered on a node right after our own request finished, then let the
+gateway learn each backend's capacity from the backend itself
+(`max_parallel: auto`). ADR-025 recorded and implemented; the ADR-020
+busy-ceiling stacks on top of it (user's choice).
+
+**A — stale-observation suppression:** `SlotsObservation` carries
+`observed_at: Instant`; the scheduler records `last_release_at` per backend
+on release. The snapshot computes the external-occupancy segment only when
+the observation is newer than the last release, so a lagging `/slots` body
+can no longer paint phantom yellow after our own work completes.
+`scheduler::tests::snapshot_reports_slot_occupancy` extended: after
+completion the stale observation yields `None` (no phantom), a fresh
+observation restores `Some(1)`.
+
+**B — post-completion re-probe:** `monitor::refresh_slots_once` (gated by
+`probe_slots_interval`/`slots_path`, fail-open, never probes TTL backends)
+runs after every release via the scheduler's injected
+`Option<reqwest::Client>` (`None` in unit tests), so a real yellow bar
+returns within one RTT of our own completion instead of lagging by
+`probe_interval_secs`. New test
+`monitor::tests::refresh_slots_once_updates_observation_and_respects_gate`.
+
+**ADR-025 (`docs/development/DECISIONS.md`):** `max_parallel` becomes an
+enum `Fixed(u32) | Auto` (serde: positive integer or `auto`). `Auto`
+resolves the capacity base to the backend's last observed `/slots` `total`
+- sticky via `NodeState.last_valid_total` (a learned `total` survives `[]`,
+ADR-022; fallback 1 only when there was never a value). Resolved per policy
+evaluation from `PolicyInput.states` (no new plumbing - the ADR-022 probe
+and ADR-024 dispatch check already feed `update_slots`), and in the snapshot
+(two-stage: `resolve(None)` + `max_parallel_auto` flag, then the spawn-loop
+enrichment overwrites with the observed `total` - a stable configuration
+value, so the busy-staleness gate does not apply). Stacks with ADR-020:
+with both flags on, `free = min(total - reservations, total - busy)`; the
+flags are orthogonal. Validation: `auto` bypasses `>= 1`, requires
+`slots_path`. Visibility: `BackendInfo.max_parallel` exports the resolved
+value plus the `max_parallel_auto` flag; `/admin/config` serializes
+`auto`; the dashboard marks auto backends with an "auto" badge (Overview
+card + Nodes table Cap column). Refashions ADR-020 for `auto` backends:
+`/slots.total` becomes the capacity source; "reservations are the source of
+truth" now governs fixed-capacity backends. 7 new tests (config x2,
+policy x3, monitor x1, scheduler x1) + the UI-shell assertion.
+
+**Dashboard auth bug - found and fixed (066af55):** the embedded dashboard
+sent the saved admin token without the scheme prefix the gateway requires
+(secret-scrubber artifact committed in Phase 8, `4dc6123`, present in every
+release since): with an admin token set, every `/admin/*` call from the
+dashboard got 401 -> login loop; masked while no token is configured (empty
+token -> header omitted). Fixed with a scrubber-safe construction; the
+canary grep for the scrub marker across `src/` is now clean (0 hits).
+Committed separately from the feature work, per the user's commit-split
+decision.
+
+**Verification:** `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings` (0 warnings), `cargo test` -> 168 passed, 0 failed (160 at HEAD +
+8 new tests). Canary grep for the scrub marker across `src/`: clean.
+Committed as three commits on `main`: 58af289 (A+B; its tree verified
+standalone: 161 passed), 1817e21 (ADR-025; tree verified standalone: 168
+passed), 066af55 (dashboard auth fix).
+
+**Next action:** optional visual UI check (auto badge, yellow bar after
+completion, dashboard login with a token set); tag/release decision for
+v0.3.4 if wanted.
