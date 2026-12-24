@@ -144,7 +144,7 @@ window.addEventListener("unload", () => ctl.abort());
 
 function tok() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
 async function api(path) {
-  const r = await fetch(path, { headers: tok() ? { Authorization: "***" + tok() } : {}, signal: ctl.signal });
+  const r = await fetch(path, { headers: tok() ? { Authorization: "Bearer " + tok() } : {}, signal: ctl.signal });
   if (r.status === 401) { showLogin(); throw new Error("unauthorized"); }
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
