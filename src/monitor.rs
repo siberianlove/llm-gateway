@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -54,6 +54,10 @@ pub struct SlotCounts {
 pub struct SlotsObservation {
     pub text: String,
     pub counts: Option<SlotCounts>,
+    /// Monotonic timestamp of this `/slots` read. The scheduler suppresses
+    /// readings that predate its last reservation release, so a stale "busy"
+    /// snapshot can never masquerade as external work (phantom-slot fix).
+    pub observed_at: Instant,
 }
 
 /// Snapshot of one backend's monitor state. Read-only; safe to clone and
@@ -472,6 +476,7 @@ async fn observe_optional(
                     state.slots = Some(SlotsObservation {
                         text: truncated,
                         counts,
+                        observed_at: Instant::now(),
                     });
                 }
             }
@@ -529,7 +534,33 @@ pub(crate) async fn fetch_slot_counts(
     Some(SlotsObservation {
         text: truncated,
         counts,
+        observed_at: Instant::now(),
     })
+}
+
+/// Option B (phantom-slot fix): a one-shot fresh `/slots` read for a backend
+/// the gateway just finished work on. Refreshes the stored observation so a
+/// stale snapshot that still counted the just-finished request does not linger
+/// as a phantom "external" slot on the dashboard. Fire-and-forget and
+/// display-only: respects `probe_slots_interval` (a probe must never autoload
+/// a TTL-evicted model) and fails open, so any error leaves the previous
+/// observation untouched. Never touches reservations (invariant 9).
+pub(crate) async fn refresh_slots_once(
+    http: &reqwest::Client,
+    backend: &BackendConfig,
+    states: &NodeStates,
+) {
+    // TTL backends are never probed: a probe could autoload an evicted model.
+    // Same rule as the periodic loop (observe_optional's gate).
+    if !backend.probe_slots_interval || backend.slots_path.is_none() {
+        return;
+    }
+    let endpoint = states.active_endpoint(&backend.id).await.unwrap_or(0);
+    if let Some(observation) =
+        fetch_slot_counts(http, backend, endpoint, backend.health.probe_timeout).await
+    {
+        states.update_slots(&backend.id, observation).await;
+    }
 }
 
 /// Tolerant `/slots` parser (ADR-020, ADR-022): extract `(total, busy)` from
@@ -1139,6 +1170,7 @@ mod tests {
                 SlotsObservation {
                     text: r#"[{"id":0,"is_processing":true}]"#.into(),
                     counts: Some(SlotCounts { total: 1, busy: 1 }),
+                    observed_at: Instant::now(),
                 },
             )
             .await;
@@ -1154,8 +1186,44 @@ mod tests {
                 SlotsObservation {
                     text: String::new(),
                     counts: None,
+                    observed_at: Instant::now(),
                 },
             )
             .await;
+    }
+
+    /// Option B (phantom-slot fix): refresh_slots_once re-reads `/slots` and
+    /// feeds the observation into NodeStates, and respects the TTL gate (a
+    /// backend with `probe_slots_interval: false` is never probed, so a probe
+    /// cannot autoload a TTL-evicted model).
+    #[tokio::test]
+    async fn refresh_slots_once_updates_observation_and_respects_gate() {
+        let app = Router::new().route(
+            "/slots",
+            get(|| async { r#"[{"id":0,"is_processing":true}]"# }),
+        );
+        let addr = spawn_mock(app).await;
+        let backend = backend_with(addr.port(), "n1");
+        let http = reqwest::Client::new();
+
+        // Fresh read lands in NodeStates.
+        let states = NodeStates::new(&["n1".to_string()]);
+        refresh_slots_once(&http, &backend, &states).await;
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(
+            s.slots.as_ref().unwrap().counts,
+            Some(SlotCounts { total: 1, busy: 1 })
+        );
+
+        // TTL backends are never probed: the observation is left untouched.
+        let mut off = backend;
+        off.probe_slots_interval = false;
+        let states2 = NodeStates::new(&["n1".to_string()]);
+        refresh_slots_once(&http, &off, &states2).await;
+        let s2 = states2.get("n1").await.unwrap();
+        assert!(
+            s2.slots.is_none(),
+            "probe_slots_interval=false must not probe"
+        );
     }
 }

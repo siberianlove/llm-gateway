@@ -125,15 +125,13 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
             probe_interval: b.health.probe_interval,
         })
         .collect();
-    let monitor_join = monitor::spawn_monitor(
-        targets,
-        states.clone(),
-        reqwest::Client::new(),
-        shutdown.clone(),
-    );
+    let http = reqwest::Client::new();
+    let monitor_join =
+        monitor::spawn_monitor(targets, states.clone(), http.clone(), shutdown.clone());
     let (scheduler_handle, scheduler_join) = scheduler::spawn(
         config.clone(),
         states.clone(),
+        Some(http),
         shutdown.clone(),
         Duration::from_millis(100),
     );

@@ -101,6 +101,16 @@ struct Scheduler {
     activity: ActivityRing,
     cancel_requested: HashSet<RequestId>,
     draining: bool,
+    /// backend id -> when its reservation was last released
+    /// (`handle_complete`). A `/slots` observation older than this may
+    /// still count the request we just finished, so the Snapshot branch
+    /// treats it as no data instead of showing a phantom external slot
+    /// (phantom-slot fix, Option A).
+    last_release_at: HashMap<BackendId, Instant>,
+    /// Client for the post-completion `/slots` re-probe (Option B).
+    /// `None` disables it (unit tests of the queuing logic). The re-probe
+    /// is display-only and never a scheduling input (invariant 9).
+    slots_http: Option<reqwest::Client>,
 }
 
 /// Phase-5 selection: delegate to the pure policy functions in `policy.rs`
@@ -142,7 +152,11 @@ fn select_backend(
 }
 
 impl Scheduler {
-    fn new(config: Arc<GatewayConfig>, states: NodeStates) -> Self {
+    fn new(
+        config: Arc<GatewayConfig>,
+        states: NodeStates,
+        slots_http: Option<reqwest::Client>,
+    ) -> Self {
         Self {
             queue: Queue::new(config.defaults.max_queued),
             reservations: HashMap::new(),
@@ -152,6 +166,8 @@ impl Scheduler {
             activity: ActivityRing::default(),
             cancel_requested: HashSet::new(),
             draining: false,
+            last_release_at: HashMap::new(),
+            slots_http,
             config,
             states,
         }
@@ -381,6 +397,13 @@ impl Scheduler {
         };
         self.cancel_requested.remove(&id);
 
+        // Option A (phantom-slot fix): stamp the release. A `/slots`
+        // observation taken before this instant may still count the
+        // request we just freed, so the Snapshot branch treats it as
+        // stale (no data) rather than phantom external work.
+        self.last_release_at
+            .insert(info.backend.clone(), Instant::now());
+
         let state = match completion {
             Completion::Ok => RequestState::Completed,
             Completion::Err => RequestState::Failed,
@@ -413,8 +436,46 @@ impl Scheduler {
         });
         debug!(request_id = id, ?state, "request completed");
 
+        // Option B (phantom-slot fix): re-probe /slots so the stale
+        // observation is refreshed promptly instead of lingering until
+        // the next periodic probe. Fire-and-forget, display-only.
+        self.spawn_slots_refresh(&info.backend);
+
         // Wake the queue: freed capacity may serve waiters.
         self.dispatch_pass().await;
+    }
+
+    /// Option B (phantom-slot fix): fire-and-forget `/slots` re-probe after
+    /// this gateway's own request finished on `backend_id`. Refreshes the
+    /// display observation so a stale reading (which may still count the
+    /// finished request) does not linger as a phantom external slot. No
+    /// I/O in the actor: the probe runs in a detached task. Gated on
+    /// `probe_slots_interval` + `slots_path`, and on an injected client
+    /// (`None` in unit tests disables it).
+    fn spawn_slots_refresh(&self, backend_id: &BackendId) {
+        let Some(http) = self.slots_http.as_ref() else {
+            return;
+        };
+        let Some(backend) = self
+            .config
+            .backends
+            .iter()
+            .find(|b| b.id == *backend_id)
+            .cloned()
+        else {
+            return;
+        };
+        // TTL backends are never probed (a probe could autoload an evicted
+        // model); refresh_slots_once enforces this too, but skipping the
+        // spawn here avoids a pointless task per completion.
+        if !backend.probe_slots_interval || backend.slots_path.is_none() {
+            return;
+        }
+        let http = http.clone();
+        let states = self.states.clone();
+        tokio::spawn(async move {
+            crate::monitor::refresh_slots_once(&http, &backend, &states).await;
+        });
     }
 
     /// ADR-024: release an assignment without marking the request terminal.
@@ -726,13 +787,14 @@ impl SchedulerHandle {
 pub fn spawn(
     config: Arc<GatewayConfig>,
     states: NodeStates,
+    slots_http: Option<reqwest::Client>,
     shutdown: CancellationToken,
     tick: Duration,
 ) -> (SchedulerHandle, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let handle = SchedulerHandle { tx };
     let join = tokio::spawn(async move {
-        let mut sched = Scheduler::new(config, states.clone());
+        let mut sched = Scheduler::new(config, states.clone(), slots_http);
         let mut ticker = tokio::time::interval(tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -771,20 +833,33 @@ pub fn spawn(
                                     // shows work that did not come through
                                     // this gateway. None without a valid
                                     // observation (ADR-022: empty = no data).
-                                    if let Some(counts) =
-                                        st.slots.as_ref().and_then(|s| s.counts)
-                                    {
-                                        bi.slots_busy = Some(counts.busy);
-                                        bi.slots_total = Some(counts.total);
-                                        // Busy slots that are not this
-                                        // gateway's own: observed busy minus
-                                        // our in-flight reservations, clamped
-                                        // at zero. Display estimate only (the
-                                        // observation can lag the live
-                                        // reservation count), never a
-                                        // scheduling input (invariant 9).
-                                        bi.slots_busy_external =
-                                            Some(counts.busy.saturating_sub(bi.active));
+                                    if let Some(obs) = st.slots.as_ref() {
+                                        // Option A (phantom-slot fix): a /slots
+                                        // reading taken before our last release
+                                        // on this backend may still count the
+                                        // request we just finished. Treat it as
+                                        // no data (ADR-022) rather than phantom
+                                        // external work; the post-completion
+                                        // re-probe (Option B) replaces it with a
+                                        // fresh reading.
+                                        let stale = sched
+                                            .last_release_at
+                                            .get(&bi.backend_id)
+                                            .is_some_and(|rel| obs.observed_at < *rel);
+                                        if let Some(counts) = obs.counts && !stale {
+                                            bi.slots_busy = Some(counts.busy);
+                                            bi.slots_total = Some(counts.total);
+                                            // Busy slots that are not this
+                                            // gateway's own: observed busy
+                                            // minus our in-flight
+                                            // reservations, clamped at zero.
+                                            // Display estimate only (the
+                                            // observation can lag the live
+                                            // reservation count), never a
+                                            // scheduling input (invariant 9).
+                                            bi.slots_busy_external =
+                                                Some(counts.busy.saturating_sub(bi.active));
+                                        }
                                     }
                                 }
                             }
@@ -966,6 +1041,7 @@ mod tests {
         let (handle, join) = spawn(
             config,
             states.clone(),
+            None,
             shutdown.clone(),
             Duration::from_millis(10),
         );
@@ -1494,6 +1570,7 @@ mod tests {
                 SlotsObservation {
                     text: r#"[{"id":0,"is_processing":true}]"#.into(),
                     counts: Some(SlotCounts { total: 1, busy: 1 }),
+                    observed_at: Instant::now(),
                 },
             )
             .await;
@@ -1524,10 +1601,31 @@ mod tests {
         h.complete(1, Completion::Ok);
         let snap = h.snapshot().await;
         let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        // Option A (phantom-slot fix): the observation predates the release we
+        // just did, so it may still count the finished request. Treat it as no
+        // data instead of phantom external work.
+        assert_eq!(
+            b1.slots_busy_external, None,
+            "a stale observation is not shown as external work"
+        );
+        // A fresh observation (what the post-completion re-probe produces)
+        // restores the external occupancy.
+        states
+            .update_slots(
+                "b1",
+                SlotsObservation {
+                    text: r#"[{"id":0,"is_processing":true}]"#.into(),
+                    counts: Some(SlotCounts { total: 1, busy: 1 }),
+                    observed_at: Instant::now(),
+                },
+            )
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
         assert_eq!(
             b1.slots_busy_external,
             Some(1),
-            "external occupancy returns once the gateway's work is done"
+            "a fresh observation shows external occupancy again"
         );
         h.shutdown();
         sd.cancel();

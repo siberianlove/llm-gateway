@@ -525,6 +525,7 @@ mod tests {
         st.get_mut(id).unwrap().slots = Some(SlotsObservation {
             text: String::new(),
             counts: Some(SlotCounts { total, busy }),
+            observed_at: Instant::now(),
         });
         st
     }
@@ -603,6 +604,7 @@ mod tests {
         st.get_mut("b1").unwrap().slots = Some(SlotsObservation {
             text: "[]".into(),
             counts: None,
+            observed_at: Instant::now(),
         });
         let r = res(&[]);
         let p = profile(&["b1"], Strategy::Balanced);

@@ -924,6 +924,7 @@ mod tests {
         let (handle, _join) = scheduler::spawn(
             config.clone(),
             states.clone(),
+            None,
             token.clone(),
             Duration::from_millis(10),
         );
@@ -1576,6 +1577,7 @@ mod tests {
         let (handle, _join) = scheduler::spawn(
             config.clone(),
             states.clone(),
+            None,
             token.clone(),
             Duration::from_millis(10),
         );

@@ -104,6 +104,7 @@ mod tests {
         let (handle, _join) = scheduler::spawn(
             config.clone(),
             states.clone(),
+            None,
             CancellationToken::new(),
             Duration::from_millis(10),
         );
