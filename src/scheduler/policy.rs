@@ -137,9 +137,23 @@ pub fn has_eligible(inp: &PolicyInput) -> bool {
     !eligible(inp).is_empty()
 }
 
+/// Last observed `/slots` total (array length) for a backend, or `None` when
+/// no valid observation exists (ADR-022: empty/malformed = no data). This is
+/// the capacity base for `max_parallel: auto` (ADR-025), independent of the
+/// ADR-020 `use_slots_for_capacity` busy ceiling.
+fn observed_total(inp: &PolicyInput, b: &BackendConfig) -> Option<usize> {
+    inp.states.get(&b.id).and_then(|s| s.observed_total())
+}
+
+/// Resolved capacity base (ADR-025): the configured `max_parallel`, or for
+/// `auto` the last observed `/slots` total (fallback 1 when no observation).
+fn resolve_capacity(inp: &PolicyInput, b: &BackendConfig) -> usize {
+    b.max_parallel.resolve(observed_total(inp, b))
+}
+
 fn free_slots(inp: &PolicyInput, b: &BackendConfig) -> usize {
     let used = inp.reservations.get(&b.id).copied().unwrap_or(0);
-    let quota = (b.max_parallel as usize).saturating_sub(used);
+    let quota = resolve_capacity(inp, b).saturating_sub(used);
     // ADR-020: when opted in, a valid `/slots` observation acts only as a
     // conservative ceiling — it can reduce free capacity, never increase it.
     // Missing/malformed/empty observations (or the flag off) leave `quota`
@@ -306,7 +320,7 @@ fn decide_balanced(inp: &PolicyInput) -> PolicyOutcome {
 
     let mut best: Option<(f64, &BackendConfig)> = None;
     for b in &cands {
-        let cap = free_slots(inp, b) as f64 / b.max_parallel.max(1) as f64;
+        let cap = free_slots(inp, b) as f64 / resolve_capacity(inp, b).max(1) as f64;
         let score = W_QUALITY * quality_norm(inp, b)
             + W_CAPACITY * cap
             + W_LATENCY * latency_norm_for(b, &lat)
@@ -342,7 +356,7 @@ fn decide_throughput(inp: &PolicyInput) -> PolicyOutcome {
     }
     let mut best: Option<(f64, &BackendConfig)> = None;
     for b in &cands {
-        let ratio = free_slots(inp, b) as f64 / b.max_parallel.max(1) as f64;
+        let ratio = free_slots(inp, b) as f64 / resolve_capacity(inp, b).max(1) as f64;
         // Order: capacity ratio desc, affinity tie-break, rank asc, id asc.
         let better = match best {
             None => true,
@@ -388,7 +402,7 @@ pub fn decide(inp: &PolicyInput) -> PolicyOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EndpointConfig, HealthConfig, Strategy};
+    use crate::config::{EndpointConfig, HealthConfig, MaxParallel, Strategy};
     use crate::monitor::{NodeHealth, SlotCounts, SlotsObservation};
     use std::collections::{BTreeMap, VecDeque};
 
@@ -403,7 +417,7 @@ mod tests {
             backend_model: "m-gguf".into(),
             quantization: None,
             quality_rank: rank,
-            max_parallel,
+            max_parallel: MaxParallel::Fixed(max_parallel),
             enabled: true,
             health: HealthConfig {
                 path: "/health".into(),
@@ -421,6 +435,14 @@ mod tests {
         }
     }
 
+    /// A backend with `max_parallel: auto` (ADR-025): capacity is resolved
+    /// from the last `/slots` observation, not a configured constant.
+    fn backend_auto(id: &str, rank: u32) -> BackendConfig {
+        let mut b = backend(id, rank, 1);
+        b.max_parallel = MaxParallel::Auto;
+        b
+    }
+
     fn healthy_state(id: &str) -> NodeState {
         NodeState {
             backend_id: id.to_string(),
@@ -436,6 +458,7 @@ mod tests {
             probe_latency: None,
             latency_samples: VecDeque::new(),
             slots: None,
+            last_valid_total: None,
             metrics: BTreeMap::new(),
         }
     }
@@ -522,11 +545,13 @@ mod tests {
     /// Healthy state carrying a valid `/slots` observation.
     fn states_with_slots(id: &str, total: usize, busy: usize) -> HashMap<String, NodeState> {
         let mut st = states_with(&[(id, NodeHealth::Healthy)]);
-        st.get_mut(id).unwrap().slots = Some(SlotsObservation {
+        let s = st.get_mut(id).unwrap();
+        s.slots = Some(SlotsObservation {
             text: String::new(),
             counts: Some(SlotCounts { total, busy }),
             observed_at: Instant::now(),
         });
+        s.last_valid_total = Some(total);
         st
     }
 
@@ -611,6 +636,52 @@ mod tests {
         match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
             PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
             other => panic!("empty /slots must not zero capacity, got {other:?}"),
+        }
+    }
+
+    // ---- ADR-025: max_parallel: auto ----
+
+    #[test]
+    fn auto_resolves_to_observed_total() {
+        // max_parallel: auto, last /slots says total=4. One reservation held:
+        // base 4 -> 3 free -> dispatchable. (Fallback 1 would block.)
+        let bs = vec![backend_auto("b1", 0)];
+        let st = states_with_slots("b1", 4, 0);
+        let r = res(&[("b1", 1)]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::Selected(d) => assert_eq!(d.backend_id, "b1"),
+            other => panic!("auto base must be the observed total, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_falls_back_to_one_without_observation() {
+        // max_parallel: auto but no /slots observation -> capacity 1 (no
+        // data). One reservation held -> 0 free -> not dispatchable.
+        let bs = vec![backend_auto("b1", 0)];
+        let st = states_with(&[("b1", NodeHealth::Healthy)]);
+        let r = res(&[("b1", 1)]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::NothingDispatchable => {}
+            other => panic!("auto fallback must be 1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_stacks_with_use_slots_for_capacity_ceiling() {
+        // auto base = 4 (observed total); the busy ceiling (total - busy = 0)
+        // must reduce capacity below the base.
+        let mut b = backend_auto("b1", 0);
+        b.use_slots_for_capacity = true;
+        let bs = vec![b];
+        let st = states_with_slots("b1", 4, 4);
+        let r = res(&[]);
+        let p = profile(&["b1"], Strategy::Balanced);
+        match decide(&input(at(0), &bs, &p, &st, &r, None, None)) {
+            PolicyOutcome::NothingDispatchable => {}
+            other => panic!("ceiling must stack over auto base, got {other:?}"),
         }
     }
 

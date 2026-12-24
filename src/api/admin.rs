@@ -191,7 +191,7 @@ mod tests {
     use crate::api::router;
     use crate::config::{
         AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
-        ProfileConfig, ServerConfig, Strategy,
+        MaxParallel, ProfileConfig, ServerConfig, Strategy,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -212,7 +212,7 @@ mod tests {
             backend_model: "test-model-gguf".into(),
             quantization: Some(format!("q{rank}")),
             quality_rank: rank,
-            max_parallel,
+            max_parallel: MaxParallel::Fixed(max_parallel),
             enabled: true,
             health: HealthConfig {
                 path: "/health".into(),

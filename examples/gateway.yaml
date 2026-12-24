@@ -44,6 +44,15 @@ backends:
     quantization: "Q8_0"
     quality_rank: 0                        # best quantization
     max_parallel: 1
+    # ADR-025 (opt-in): `max_parallel: auto` resolves this backend's
+    # capacity base from its own `/slots` total (last observation; a
+    # learned total survives an empty `[]`, fallback 1 only before the
+    # first valid observation). Requires `slots_path` (the default
+    # `/slots` satisfies it). Stacks with `use_slots_for_capacity`
+    # (ADR-020): `auto` sets the base, the ceiling can still reduce
+    # dispatchable capacity. The dashboard marks auto backends with an
+    # "auto" badge.
+    # max_parallel: auto
     enabled: true
     health:
       path: "/health"

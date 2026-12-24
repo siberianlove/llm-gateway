@@ -337,7 +337,7 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EndpointConfig, HealthConfig};
+    use crate::config::{EndpointConfig, HealthConfig, MaxParallel};
     use crate::testutil::spawn_mock;
     use axum::Json;
     use axum::body::Body;
@@ -356,7 +356,7 @@ mod tests {
             backend_model: "test-model-upstream".into(),
             quantization: None,
             quality_rank: 0,
-            max_parallel: 1,
+            max_parallel: MaxParallel::Fixed(1),
             enabled: true,
             health: HealthConfig {
                 path: "/health".into(),

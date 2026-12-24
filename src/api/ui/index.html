@@ -46,6 +46,7 @@
   .badge.completed { color: var(--green); border-color: var(--green); }
   .badge.failed { color: var(--red); border-color: var(--red); }
   .badge.cancelled, .badge.timed_out { color: var(--yellow); border-color: var(--yellow); }
+  .badge.auto { color: var(--blue); border-color: var(--blue); }
   h2 { font-size: 14px; margin: 18px 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -209,6 +210,12 @@ function backendCfg(id) {
   return (configData.backends || []).find((b) => b.id === id) || {};
 }
 
+// ADR-025: `auto` backends get an "auto" badge — the capacity shown is the
+// resolved value (last observed /slots total, or 1 before the first
+// observation), not a configured constant.
+const autoBadge = (b) => b.max_parallel_auto
+  ? ' <span class="badge auto" title="capacity resolved from the backend\'s /slots total (ADR-025)">auto</span>'
+  : "";
 function renderNodes(container, detailed) {
   const list = (statusData && statusData.backends) || [];
   if (!list.length) { container.innerHTML = '<div class="empty">No backends configured.</div>'; return; }
@@ -238,7 +245,7 @@ function renderNodes(container, detailed) {
         <div class="top"><span class="dot ${dotClass(b.health)}"></span>
           <span class="name">${esc(b.backend_id)}</span>
           <span class="badge ${b.health}">${healthLabel(b.health)}</span></div>
-        <div class="sub">${esc(cfg.model_family || "")} ${esc(b.quantization || "")} &middot; rank ${b.quality_rank}</div>
+        <div class="sub">${esc(cfg.model_family || "")} ${esc(b.quantization || "")} &middot; rank ${b.quality_rank}${autoBadge(b)}</div>
         <div class="load"><div class="bar" title="blue: this gateway's requests &middot; yellow: external work"><div style="width:${v.ours}%"></div><div class="ext" style="width:${v.ext}%"></div></div>
           <span class="mono">${v.num}</span></div>
       </div>`;
@@ -263,7 +270,7 @@ function renderNodes(container, detailed) {
         <td><span class="badge ${b.health}">${healthLabel(b.health)}</span></td>
         <td class="mono">${b.active}</td>
         <td class="mono">${free}</td>
-        <td class="mono">${cap}</td>
+        <td class="mono">${cap}${autoBadge(b)}</td>
         <td>${cfg.enabled === false ? "no" : "yes"}</td></tr>`;
     }).join("")}</table>`;
 }

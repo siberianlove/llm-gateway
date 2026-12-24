@@ -233,6 +233,10 @@ pub struct BackendInfo {
     pub active_base_url: Option<String>,
     pub active: usize,
     pub max_parallel: u32,
+    /// `true` when this backend's `max_parallel` is `auto` (ADR-025): the
+    /// capacity above is the resolved value (last observed `/slots` total,
+    /// or 1 before the first observation), not a configured constant.
+    pub max_parallel_auto: bool,
     pub quality_rank: u32,
     pub quantization: Option<String>,
     /// Backend-reported slot occupancy from the latest `/slots` observation

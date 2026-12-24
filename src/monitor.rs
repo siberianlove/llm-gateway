@@ -84,6 +84,10 @@ pub struct NodeState {
     pub probe_latency: Option<Duration>,
     pub latency_samples: VecDeque<Duration>,
     pub slots: Option<SlotsObservation>,
+    /// Last valid `/slots` total (ADR-025): sticky across `[]`/malformed
+    /// observations so a previously learned capacity is not lost (ADR-022:
+    /// empty = no data). Only meaningful for `max_parallel: auto` backends.
+    pub last_valid_total: Option<usize>,
     pub metrics: BTreeMap<String, f64>,
 }
 
@@ -126,6 +130,7 @@ impl NodeState {
             probe_latency: None,
             latency_samples: VecDeque::new(),
             slots: None,
+            last_valid_total: None,
             metrics: BTreeMap::new(),
         }
     }
@@ -133,6 +138,23 @@ impl NodeState {
     /// Whether the scheduler may consider this node for dispatch right now.
     pub fn dispatchable(&self) -> bool {
         self.health == NodeHealth::Healthy
+    }
+
+    /// Last observed `/slots` total (array length), or `None` when no valid
+    /// observation exists (ADR-022: empty/malformed = no data). This is the
+    /// capacity base for `max_parallel: auto` (ADR-025).
+    pub fn observed_total(&self) -> Option<usize> {
+        self.last_valid_total
+    }
+
+    /// Store a `/slots` observation, keeping the last valid total sticky so a
+    /// transient `[]` (ADR-022: no data) does not lose a previously learned
+    /// capacity for `max_parallel: auto` backends (ADR-025).
+    fn set_slots(&mut self, observation: SlotsObservation) {
+        if let Some(counts) = &observation.counts {
+            self.last_valid_total = Some(counts.total);
+        }
+        self.slots = Some(observation);
     }
 }
 
@@ -183,7 +205,7 @@ impl NodeStates {
     pub async fn update_slots(&self, id: &str, observation: SlotsObservation) {
         let mut guard = self.inner.lock().await;
         if let Some(state) = guard.get_mut(id) {
-            state.slots = Some(observation);
+            state.set_slots(observation);
         }
     }
 
@@ -473,7 +495,7 @@ async fn observe_optional(
                     let counts = parse_slot_counts(&text);
                     // Bound stored payload; raw JSON kept for display only.
                     let truncated: String = text.chars().take(2048).collect();
-                    state.slots = Some(SlotsObservation {
+                    state.set_slots(SlotsObservation {
                         text: truncated,
                         counts,
                         observed_at: Instant::now(),
@@ -652,7 +674,7 @@ pub fn spawn_with_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EndpointConfig, HealthConfig};
+    use crate::config::{EndpointConfig, HealthConfig, MaxParallel};
     use crate::testutil::spawn_mock;
     use axum::Router;
     use axum::routing::get;
@@ -671,7 +693,7 @@ mod tests {
             backend_model: id.to_string(),
             quantization: None,
             quality_rank: 0,
-            max_parallel: 1,
+            max_parallel: MaxParallel::Fixed(1),
             enabled: true,
             health: HealthConfig {
                 path: "/health".into(),
@@ -1190,6 +1212,45 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    /// ADR-025: the learned `/slots` total is sticky. A valid observation sets
+    /// `observed_total`; a later empty `[]` (counts: None, ADR-022: no data)
+    /// must NOT wipe it, so a transient empty response does not drop an
+    /// `auto` backend's capacity back to the fallback.
+    #[tokio::test]
+    async fn observed_total_survives_empty_observation() {
+        let states = NodeStates::new(&["n1".to_string()]);
+        // No observation yet.
+        assert_eq!(states.get("n1").await.unwrap().observed_total(), None);
+        // A valid observation learns the total.
+        states
+            .update_slots(
+                "n1",
+                SlotsObservation {
+                    text: r#"[{"id":0},{"id":1},{"id":2},{"id":3}]"#.into(),
+                    counts: Some(SlotCounts { total: 4, busy: 0 }),
+                    observed_at: Instant::now(),
+                },
+            )
+            .await;
+        assert_eq!(states.get("n1").await.unwrap().observed_total(), Some(4));
+        // An empty [] (counts: None) keeps the learned total sticky.
+        states
+            .update_slots(
+                "n1",
+                SlotsObservation {
+                    text: "[]".into(),
+                    counts: None,
+                    observed_at: Instant::now(),
+                },
+            )
+            .await;
+        assert_eq!(
+            states.get("n1").await.unwrap().observed_total(),
+            Some(4),
+            "a transient [] must not lose the learned capacity (ADR-025)"
+        );
     }
 
     /// Option B (phantom-slot fix): refresh_slots_once re-reads `/slots` and

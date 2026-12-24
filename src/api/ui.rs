@@ -31,7 +31,7 @@ mod tests {
     use crate::api::router;
     use crate::config::{
         AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
-        ProfileConfig, ServerConfig, Strategy,
+        MaxParallel, ProfileConfig, ServerConfig, Strategy,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -68,7 +68,7 @@ mod tests {
                 backend_model: "test-model-gguf".into(),
                 quantization: Some("q4".into()),
                 quality_rank: 1,
-                max_parallel: 1,
+                max_parallel: MaxParallel::Fixed(1),
                 enabled: true,
                 health: HealthConfig {
                     path: "/health".into(),
@@ -143,6 +143,8 @@ mod tests {
             assert!(body.contains("<th>Active</th>"));
             assert!(body.contains("<th>Free</th>"));
             assert!(body.contains("<th>Cap</th>"));
+            // ADR-025: `auto` capacity backends are marked in the dashboard.
+            assert!(body.contains("max_parallel_auto"));
         }
     }
 

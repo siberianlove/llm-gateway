@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::config::{BackendConfig, GatewayConfig};
+use crate::config::{BackendConfig, GatewayConfig, MaxParallel};
 use crate::monitor::{NodeHealth, NodeState, NodeStates};
 use crate::types::{
     ActiveInfo, ActivityEntry, ActivityInfo, ActivityRing, BackendId, BackendInfo, Completion,
@@ -181,9 +181,9 @@ impl Scheduler {
         self.reservations.get(id).copied().unwrap_or(0)
     }
 
-    fn try_reserve(&mut self, id: &BackendId, max_parallel: u32) -> bool {
+    fn try_reserve(&mut self, id: &BackendId, capacity: usize) -> bool {
         let used = self.reservation(id);
-        if used >= max_parallel as usize {
+        if used >= capacity {
             return false;
         }
         *self.reservations.entry(id.clone()).or_insert(0) += 1;
@@ -242,7 +242,10 @@ impl Scheduler {
             .iter()
             .find(|b| b.id == decision.backend_id)?
             .clone();
-        if !self.try_reserve(&backend.id, backend.max_parallel) {
+        let capacity = backend
+            .max_parallel
+            .resolve(snap.get(&backend.id).and_then(|s| s.observed_total()));
+        if !self.try_reserve(&backend.id, capacity) {
             return None;
         }
         let id = req.id;
@@ -622,7 +625,10 @@ impl Scheduler {
             let Some(backend_cfg) = backend_cfg else {
                 break;
             };
-            if !self.try_reserve(&backend_cfg.id, backend_cfg.max_parallel) {
+            let capacity = backend_cfg
+                .max_parallel
+                .resolve(snap.get(&backend_cfg.id).and_then(|s| s.observed_total()));
+            if !self.try_reserve(&backend_cfg.id, capacity) {
                 // Capacity vanished between select and reserve (cannot
                 // happen inside the single-owner actor, but stay safe):
                 // drop the dispatch and let the next pass retry. The entry
@@ -688,7 +694,8 @@ impl Scheduler {
                 health: NodeHealth::Unknown, // caller attaches monitor health
                 active_base_url: None,       // caller attaches monitor state
                 active: self.reservation(&b.id),
-                max_parallel: b.max_parallel,
+                max_parallel: b.max_parallel.resolve(None) as u32,
+                max_parallel_auto: matches!(b.max_parallel, MaxParallel::Auto),
                 quality_rank: b.quality_rank,
                 quantization: b.quantization.clone(),
                 // Caller attaches the `/slots` observation (ADR-020).
@@ -828,6 +835,16 @@ pub fn spawn(
                                             .find(|b| b.id == bi.backend_id)
                                             .map(|b| b.base_url_at(idx))
                                     });
+                                    // ADR-025: for `auto` backends the capacity
+                                    // base is the last observed /slots total.
+                                    // Total is a stable configuration value, so
+                                    // the stale gate below (which guards busy
+                                    // counts) does not apply here.
+                                    if let Some(total) = st.observed_total()
+                                        && bi.max_parallel_auto
+                                    {
+                                        bi.max_parallel = total as u32;
+                                    }
                                     // ADR-020: expose the backend's real slot
                                     // occupancy (busy/total) so the dashboard
                                     // shows work that did not come through
@@ -912,7 +929,8 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::config::{
-        AdminConfig, DefaultsConfig, EndpointConfig, HealthConfig, ServerConfig, Strategy,
+        AdminConfig, DefaultsConfig, EndpointConfig, HealthConfig, MaxParallel, ServerConfig,
+        Strategy,
     };
     use crate::monitor::{NodeHealth, SlotCounts, SlotsObservation};
     use std::net::SocketAddr;
@@ -928,7 +946,7 @@ mod tests {
             backend_model: "test-model-gguf".into(),
             quantization: Some(format!("q{rank}")),
             quality_rank: rank,
-            max_parallel,
+            max_parallel: MaxParallel::Fixed(max_parallel),
             enabled: true,
             health: HealthConfig {
                 path: "/health".into(),
@@ -944,6 +962,15 @@ mod tests {
             probe_slots_interval: true,
             multimodal: None,
         }
+    }
+
+    /// ADR-025: an `auto` backend. Capacity is not configured; it resolves
+    /// from the last observed `/slots` total (fallback 1 until then).
+    fn backend_cfg_auto(id: &str, rank: u32) -> BackendConfig {
+        let mut b = backend_cfg(id, 1, rank);
+        b.max_parallel = MaxParallel::Auto;
+        b.slots_path = Some("/slots".into());
+        b
     }
 
     fn profile_cfg(id: &str, targets: &[&str]) -> crate::config::ProfileConfig {
@@ -1627,6 +1654,68 @@ mod tests {
             Some(1),
             "a fresh observation shows external occupancy again"
         );
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    /// ADR-025: an `auto` backend reports the resolved capacity (last observed
+    /// /slots total) in the snapshot, flagged with `max_parallel_auto` so the
+    /// UI can mark it. Without an observation the resolved value is the
+    /// fallback of 1; a valid observation updates it; an empty `[]` keeps the
+    /// learned total (sticky, ADR-022/ADR-025). A fixed backend is never
+    /// flagged and reports its configured value.
+    #[tokio::test]
+    async fn snapshot_resolves_auto_capacity() {
+        let cfg = make_config(
+            vec![backend_cfg_auto("b1", 1), backend_cfg("b2", 3, 2)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+
+        // auto, no observation yet: fallback 1, flagged auto.
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert!(b1.max_parallel_auto);
+        assert_eq!(b1.max_parallel, 1, "fallback before any observation");
+        // fixed backend: not flagged, configured value.
+        let b2 = snap.backends.iter().find(|b| b.backend_id == "b2").unwrap();
+        assert!(!b2.max_parallel_auto);
+        assert_eq!(b2.max_parallel, 3);
+
+        // A valid observation sets the resolved capacity to the observed total.
+        states
+            .update_slots(
+                "b1",
+                SlotsObservation {
+                    text: r#"[{"id":0},{"id":1},{"id":2},{"id":3}]"#.into(),
+                    counts: Some(SlotCounts { total: 4, busy: 0 }),
+                    observed_at: Instant::now(),
+                },
+            )
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(b1.max_parallel, 4, "resolved capacity = observed total");
+
+        // An empty [] (counts: None) must not wipe the learned total.
+        states
+            .update_slots(
+                "b1",
+                SlotsObservation {
+                    text: "[]".into(),
+                    counts: None,
+                    observed_at: Instant::now(),
+                },
+            )
+            .await;
+        let snap = h.snapshot().await;
+        let b1 = snap.backends.iter().find(|b| b.backend_id == "b1").unwrap();
+        assert_eq!(b1.max_parallel, 4, "learned total survives []");
+
         h.shutdown();
         sd.cancel();
         let _ = join.await;

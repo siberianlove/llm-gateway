@@ -10,7 +10,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
@@ -29,6 +29,58 @@ pub const DEFAULT_MAX_PARALLEL: u32 = 1;
 
 pub type BackendId = String;
 pub type ProfileId = String;
+
+/// `max_parallel` capacity setting (ADR-025). A backend's scheduling capacity
+/// is either a fixed number of slots or `auto`, resolved from the backend's
+/// last `/slots` observation. `auto` is an explicit opt-in: capacity is never
+/// inferred silently (the ADR-021 `multimodal` precedent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxParallel {
+    /// A fixed capacity ceiling; validated `>= 1`.
+    Fixed(u32),
+    /// Resolve capacity from the last observed `/slots` total; falls back to
+    /// 1 when no valid observation exists (ADR-022: no data is not a fault).
+    Auto,
+}
+
+impl MaxParallel {
+    /// Resolved capacity for scheduling and display: `Fixed(n) => n`,
+    /// `Auto => observed_total.unwrap_or(1)`. `observed_total` is the last
+    /// `/slots` array length, or `None` when no valid observation exists.
+    pub fn resolve(self, observed_total: Option<usize>) -> usize {
+        match self {
+            MaxParallel::Fixed(n) => n as usize,
+            MaxParallel::Auto => observed_total.unwrap_or(1),
+        }
+    }
+}
+
+impl Serialize for MaxParallel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            MaxParallel::Fixed(n) => serializer.serialize_u32(*n),
+            MaxParallel::Auto => serializer.serialize_str("auto"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MaxParallel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Fixed(u32),
+            Word(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Fixed(n) => Ok(MaxParallel::Fixed(n)),
+            Raw::Word(w) if w == "auto" => Ok(MaxParallel::Auto),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!(
+                "max_parallel must be a positive integer or 'auto', got '{w}'"
+            ))),
+        }
+    }
+}
 
 /// Routing strategy of a profile. Semantics frozen in ADR (see DECISIONS.md
 /// and IMPLEMENTATION_PLAN.md phase 1).
@@ -205,7 +257,7 @@ pub struct RawBackend {
     /// ranking must be explicit, never inferred (skill requirement 3).
     pub quality_rank: u32,
     #[serde(default = "default_max_parallel")]
-    pub max_parallel: u32,
+    pub max_parallel: MaxParallel,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -340,8 +392,8 @@ fn default_failure_threshold() -> u32 {
 fn default_recovery_threshold() -> u32 {
     DEFAULT_RECOVERY_THRESHOLD
 }
-fn default_max_parallel() -> u32 {
-    DEFAULT_MAX_PARALLEL
+fn default_max_parallel() -> MaxParallel {
+    MaxParallel::Fixed(DEFAULT_MAX_PARALLEL)
 }
 fn default_true() -> bool {
     true
@@ -389,7 +441,7 @@ pub struct BackendConfig {
     pub backend_model: String,
     pub quantization: Option<String>,
     pub quality_rank: u32,
-    pub max_parallel: u32,
+    pub max_parallel: MaxParallel,
     pub enabled: bool,
     pub health: HealthConfig,
     pub slots_path: Option<String>,
@@ -572,8 +624,14 @@ impl RawConfig {
                         continue;
                     }
                 };
-            if rb.max_parallel < 1 {
-                errors.push(format!("{ctx}: max_parallel must be >= 1"));
+            match rb.max_parallel {
+                MaxParallel::Fixed(n) if n < 1 => {
+                    errors.push(format!("{ctx}: max_parallel must be >= 1"));
+                }
+                MaxParallel::Auto if rb.slots_path.is_none() => {
+                    errors.push(format!("{ctx}: max_parallel: auto requires slots_path"));
+                }
+                _ => {}
             }
             if rb.health.probe_interval_secs < 1 {
                 errors.push(format!("{ctx}: health.probe_interval_secs must be >= 1"));
@@ -675,7 +733,7 @@ impl RawConfig {
                 backend_model,
                 quantization: rb.quantization.clone(),
                 quality_rank: rb.quality_rank,
-                max_parallel: rb.max_parallel.max(1),
+                max_parallel: rb.max_parallel,
                 enabled: rb.enabled,
                 health: HealthConfig {
                     path: rb.health.path.clone(),
@@ -911,7 +969,7 @@ profiles:
         );
         assert_eq!(cfg.server.bind.ip().to_string(), "127.0.0.1");
         assert_eq!(cfg.backends[0].backend_model, "n1"); // falls back to id
-        assert_eq!(cfg.backends[0].max_parallel, 1);
+        assert_eq!(cfg.backends[0].max_parallel, MaxParallel::Fixed(1));
         assert!(cfg.backends[0].enabled);
     }
 
@@ -1089,6 +1147,44 @@ profiles:
 "#;
         let errs = parse(y).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("max_parallel")));
+    }
+
+    /// ADR-025: `max_parallel: auto` parses and bypasses the >=1 check;
+    /// a fixed value still parses as before.
+    #[test]
+    fn max_parallel_auto_parses() {
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, max_parallel: auto}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("auto must parse (slots_path defaults to /slots)");
+        assert_eq!(cfg.backends[0].max_parallel, MaxParallel::Auto);
+
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0, max_parallel: 3}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let cfg = parse(y).expect("fixed must parse");
+        assert_eq!(cfg.backends[0].max_parallel, MaxParallel::Fixed(3));
+    }
+
+    #[test]
+    fn max_parallel_auto_without_slots_path_rejected() {
+        // auto with no slot endpoint: capacity would be permanently the
+        // fallback of 1, so it is rejected at validation.
+        let y = r#"
+backends:
+  - {id: n1, endpoint: "http://127.0.0.1:9001", quality_rank: 0,
+     max_parallel: auto, slots_path: null}
+profiles:
+  - {id: p1, strategy: quality, targets: [n1]}
+"#;
+        let errs = parse(y).expect_err("auto without slots_path must fail");
+        assert!(errs.iter().any(|e| e.contains("slots_path")));
     }
 
     #[test]
