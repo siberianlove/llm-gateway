@@ -5,7 +5,7 @@
 ## Status
 
 - Overall: `COMPLETE`
-- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19), active-request visibility (Session 20), v0.3.2 patch release (Session 21), activity metrics + human-readable uptime (Session 22), dashboard slot occupancy (Session 23), external slot occupancy + `probe_slots_interval` opt-out (Session 24), two-color bar redesign (Session 25), v0.3.3 released attested (Session 26), yellow-bar accuracy fix + ADR-025 `max_parallel: auto` capacity (Session 27)
+- Current phase: `10 — Full verification + handoff` (done: cleanup, backend auth, CI, real-node smoke, A-17 test); post-release: v0.1.0 published, ADR-020 `/slots` capacity ceiling (Session 12), ADR-021 multimodal routing (Session 13), release hygiene + attestations (Session 14), v0.3.0 released attested (Session 15), ADR-022 empty-`/slots` fix + v0.3.1 patch release (Session 16), ADR-023 multi-address backends (Session 17), ADR-024 pre-dispatch occupancy check (Session 19), active-request visibility (Session 20), v0.3.2 patch release (Session 21), activity metrics + human-readable uptime (Session 22), dashboard slot occupancy (Session 23), external slot occupancy + `probe_slots_interval` opt-out (Session 24), two-color bar redesign (Session 25), v0.3.3 released attested (Session 26), yellow-bar accuracy fix + ADR-025 `max_parallel: auto` capacity (Session 27), v0.3.4 released attested (Session 28)
 - Last updated: `2026-12-24 +05`
 - Current branch / commit: `main` (commits per phase; see git log)
 
@@ -56,6 +56,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
   - Post-v0.2.0 (ADR-021, Session 13): multimodal capability routing — per-backend `multimodal: Option<bool>` (unset/`true` = no restriction per user caveat, `false` = text-only); structural request scan (`requires_vision`, images never fetched); policy eligibility filter; 400 `vision_not_supported` at submit when no capable target. 10 new tests; total 131 passed. ACCEPTANCE A-27.
   - Post-v0.3.1 (ADR-024, Session 19): pre-dispatch occupancy check — opt-in per-backend `check_slots_before_dispatch` (default off; requires `slots_path` + `use_slots_for_capacity`); JIT `/slots` re-read in the request context right before the upstream call (incl. after ADR-009 retry); reservation-aware deferral (`busy >= active.max(1)` → `SchedulerCommand::Yield`: exactly-once release, no activity entry, no terminal state) + resubmit avoiding the backend; fresh observation fed back via `NodeStates::update_slots` (anti ping-pong, bounded JIT reads); fail-open on timeout/404/malformed/`[]`. 8 new tests; total 151 passed. ACCEPTANCE A-30.
   - Post-v0.3.3 (Session 27): yellow-bar accuracy fix — stale external-occupancy suppression (observation vs. last-release timestamps) + post-completion one-shot `/slots` re-probe — and ADR-025 `max_parallel: auto`: capacity base from the backend's own last observed `/slots` total (sticky across `[]`, fallback 1 only without data), enum `MaxParallel`, resolved-capacity plumbing through policy/scheduler/snapshot/metrics/admin, stacking with the ADR-020 ceiling, "auto" badge in the dashboard. 8 new tests; total 168 passed. ACCEPTANCE A-35.
+  - Post-v0.3.3 (Session 28): v0.3.4 released and attested — Session 27's work visually verified on an isolated mock stand (dashboard login, auto badge, occupancy bars mid-request and after completion), tag `v0.3.4` at `afc6178`, release run green after 5 attempts (macOS ARM runner pool exhaustion), 6/6 archives checksum- and attestation-verified, binary reports 0.3.4.
 - Verification run:
   - `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` (0 warnings), `cargo test` → 131 passed, 0 failed — all OK; see WORK_LOG Sessions 8–13.
 - Known gaps / blockers:
@@ -70,7 +71,7 @@ One Rust OpenAI-compatible gateway for multiple llama.cpp nodes, with public mod
 
 ## Next action
 
-`None — v0.3.3 released and attested (WORK_LOG Session 26). Session 27 committed on main: yellow-bar accuracy fix (58af289), ADR-025 `max_parallel: auto` (1817e21), dashboard Authorization header fix (066af55, pre-existing since Phase 8 `4dc6123`); this docs checkpoint closes the session. Remaining: optional visual UI check; tag/release decision.`
+`None — v0.3.4 released and attested (WORK_LOG Session 28). Visual UI check done on a mock stand; tag/release closed the session.`
 
 ## Risks / assumptions to verify
 
