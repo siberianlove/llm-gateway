@@ -26,6 +26,14 @@ pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
 pub const DEFAULT_RECOVERY_THRESHOLD: u32 = 1;
 pub const DEFAULT_MAX_PARALLEL: u32 = 1;
+/// Default GitHub repository the self-update check queries (ADR-026).
+pub const DEFAULT_UPDATE_REPO: &str = "siberianlove/llm-gateway";
+/// Default interval between update checks (6h): a check is a single HTTPS
+/// GET to the GitHub Releases API, so the default is generous.
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: u64 = 21600;
+/// Floor for `updates.check_interval_secs`: even the most update-hungry
+/// setup should not hit the GitHub API faster than once a minute.
+pub const MIN_UPDATE_CHECK_INTERVAL_SECS: u64 = 60;
 
 pub type BackendId = String;
 pub type ProfileId = String;
@@ -354,6 +362,44 @@ pub struct RawConfig {
     /// Optional alias -> profile id mapping (e.g. unsuffixed default model).
     #[serde(default)]
     pub aliases: HashMap<String, String>,
+    /// Self-update check config (ADR-026); defaults when absent.
+    #[serde(default)]
+    pub updates: RawUpdates,
+}
+
+/// Raw `updates` section (ADR-026: self-update check config).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawUpdates {
+    /// Master switch; `false` disables checks and every update endpoint.
+    #[serde(default = "default_updates_enabled")]
+    pub enabled: bool,
+    /// GitHub repository to query, as `owner/name`.
+    #[serde(default = "default_updates_repo")]
+    pub repo: String,
+    /// Interval between update checks, in seconds.
+    #[serde(default = "default_updates_check_interval_secs")]
+    pub check_interval_secs: u64,
+}
+
+impl Default for RawUpdates {
+    fn default() -> Self {
+        Self {
+            enabled: default_updates_enabled(),
+            repo: default_updates_repo(),
+            check_interval_secs: default_updates_check_interval_secs(),
+        }
+    }
+}
+
+fn default_updates_enabled() -> bool {
+    true
+}
+fn default_updates_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
+}
+fn default_updates_check_interval_secs() -> u64 {
+    DEFAULT_UPDATE_CHECK_INTERVAL_SECS
 }
 
 fn default_bind() -> String {
@@ -518,6 +564,26 @@ pub struct DefaultsConfig {
     pub max_per_session_pending: usize,
 }
 
+/// Runtime self-update config (ADR-026): a check is a single HTTPS GET to
+/// the GitHub Releases API per interval; downloads and installs are only
+/// ever explicit operator actions from the dashboard - never automatic.
+#[derive(Debug, Clone)]
+pub struct UpdatesConfig {
+    pub enabled: bool,
+    pub repo: String,
+    pub check_interval: Duration,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_updates_enabled(),
+            repo: default_updates_repo(),
+            check_interval: Duration::from_secs(DEFAULT_UPDATE_CHECK_INTERVAL_SECS),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub server: ServerConfig,
@@ -527,6 +593,8 @@ pub struct GatewayConfig {
     pub backends: Vec<BackendConfig>,
     pub profiles: Vec<ProfileConfig>,
     pub aliases: HashMap<String, ProfileId>,
+    /// Self-update check config (ADR-026).
+    pub updates: UpdatesConfig,
 }
 
 impl GatewayConfig {
@@ -864,6 +932,30 @@ impl RawConfig {
             ));
         }
 
+        // --- updates (ADR-026) ---
+        let updates_repo = self.updates.repo.trim().to_string();
+        let mut update_parts = updates_repo.split('/');
+        match (
+            update_parts.next(),
+            update_parts.next(),
+            update_parts.next(),
+        ) {
+            (Some(owner), Some(name), None)
+                if !owner.is_empty()
+                    && !name.is_empty()
+                    && !owner.contains(char::is_whitespace)
+                    && !name.contains(char::is_whitespace) => {}
+            _ => errors.push(format!(
+                "updates.repo '{}': must be 'owner/name' of a GitHub repository",
+                self.updates.repo
+            )),
+        }
+        if self.updates.check_interval_secs < MIN_UPDATE_CHECK_INTERVAL_SECS {
+            errors.push(format!(
+                "updates.check_interval_secs must be >= {MIN_UPDATE_CHECK_INTERVAL_SECS}"
+            ));
+        }
+
         if errors.is_empty() {
             Ok(GatewayConfig {
                 server: ServerConfig {
@@ -884,6 +976,11 @@ impl RawConfig {
                 backends,
                 profiles,
                 aliases: self.aliases.clone(),
+                updates: UpdatesConfig {
+                    enabled: self.updates.enabled,
+                    repo: updates_repo,
+                    check_interval: Duration::from_secs(self.updates.check_interval_secs),
+                },
             })
         } else {
             Err(errors)
@@ -971,6 +1068,46 @@ profiles:
         assert_eq!(cfg.backends[0].backend_model, "n1"); // falls back to id
         assert_eq!(cfg.backends[0].max_parallel, MaxParallel::Fixed(1));
         assert!(cfg.backends[0].enabled);
+    }
+
+    #[test]
+    fn updates_section_defaults_when_absent() {
+        // A config without an `updates` section still validates (ADR-026).
+        let cfg = parse(minimal_yaml()).expect("minimal config must validate");
+        assert!(cfg.updates.enabled);
+        assert_eq!(cfg.updates.repo, DEFAULT_UPDATE_REPO);
+        assert_eq!(
+            cfg.updates.check_interval,
+            Duration::from_secs(DEFAULT_UPDATE_CHECK_INTERVAL_SECS)
+        );
+    }
+
+    #[test]
+    fn updates_section_overrides_and_validation() {
+        let y = minimal_yaml().replace(
+            "profiles:",
+            "updates:\n  enabled: false\n  repo: \"acme/gw\"\n  check_interval_secs: 3600\n\nprofiles:",
+        );
+        let cfg = parse(&y).expect("updates overrides must validate");
+        assert!(!cfg.updates.enabled);
+        assert_eq!(cfg.updates.repo, "acme/gw");
+        assert_eq!(cfg.updates.check_interval, Duration::from_secs(3600));
+
+        // Bad repo shape and too-small interval are reported together.
+        let y = minimal_yaml().replace(
+            "profiles:",
+            "updates:\n  repo: \"not-a-repo\"\n  check_interval_secs: 5\n\nprofiles:",
+        );
+        let errs = parse(&y).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("updates.repo")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("updates.check_interval_secs"))
+        );
+
+        // Unknown keys are rejected (consistent with every other section).
+        let y = minimal_yaml().replace("profiles:", "updates:\n  bogus: 1\n\nprofiles:");
+        assert!(parse(&y).is_err());
     }
 
     #[test]

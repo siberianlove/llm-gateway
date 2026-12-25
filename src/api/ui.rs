@@ -31,7 +31,7 @@ mod tests {
     use crate::api::router;
     use crate::config::{
         AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
-        MaxParallel, ProfileConfig, ServerConfig, Strategy,
+        MaxParallel, ProfileConfig, ServerConfig, Strategy, UpdatesConfig,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -94,6 +94,12 @@ mod tests {
                 queue_priority: 0,
             }],
             aliases: HashMap::new(),
+            // ADR-026: disabled in tests - the update endpoints must never
+            // reach the network from a test run.
+            updates: UpdatesConfig {
+                enabled: false,
+                ..Default::default()
+            },
         }
     }
 
@@ -108,7 +114,12 @@ mod tests {
             CancellationToken::new(),
             Duration::from_millis(10),
         );
-        let app = router(crate::api::AppState::new(config, handle, states));
+        let app = router(crate::api::AppState::new(
+            config,
+            handle,
+            states,
+            CancellationToken::new(),
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

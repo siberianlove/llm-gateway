@@ -24,6 +24,7 @@ mod scheduler;
 #[cfg(test)]
 mod testutil;
 mod types;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,6 +57,15 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
+    // Hidden self-update handoff (ADR-026): the staged new binary is spawned
+    // as `--update-apply <old-exe> [original args...]` while the old gateway
+    // still runs. This runs before any config is loaded - the applier must
+    // never parse the operator's config - and returns the process exit code.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(pos) = argv.iter().position(|a| a == "--update-apply") {
+        std::process::exit(update::run_apply(&argv[pos + 1..]));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -136,11 +146,18 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
         Duration::from_millis(100),
     );
 
-    let app_state = api::AppState::new(config.clone(), scheduler_handle, states);
+    let app_state = api::AppState::new(config.clone(), scheduler_handle, states, shutdown.clone());
+    // The update state machine shared with the API layer (ADR-026): the
+    // periodic checker and /admin/update/* endpoints drive the same instance.
+    let update_manager = app_state.update.clone();
     let app = Router::new()
         .route("/healthz", get(healthz))
         .merge(api::router(app_state))
         .fallback(not_implemented);
+
+    // Periodic release checks (ADR-026): no-op when `updates.enabled` is
+    // false; the same token cancels the loop on shutdown.
+    update::spawn_periodic_checks(update_manager, shutdown.clone());
 
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -170,6 +187,10 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
             tokio::select! {
                 _ = ctrl_c => {},
                 _ = terminate => {},
+                // The self-update install action cancels this token to drain
+                // and exit (ADR-026): the apply child then sees EOF on its
+                // stdin pipe and swaps the executable.
+                _ = shutdown2.cancelled() => {},
             }
             tracing::info!("shutdown signal received; draining");
             // Stop accepting new work: the scheduler cancels its queued

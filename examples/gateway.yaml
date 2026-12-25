@@ -140,3 +140,13 @@ profiles:
 # Optional unsuffixed alias -> default profile.
 aliases:
   qwen4-35b-a3b: "qwen4-35b-a3b-balanced"
+
+# Self-update (ADR-026): the gateway checks GitHub Releases for a newer
+# version and the operator downloads/installs it from the dashboard. The
+# running binary is never touched while the process lives - install hands
+# off to a short-lived child that swaps the executable after this gateway
+# drains and exits. One HTTPS GET per check; auto-download is not a thing.
+updates:
+  enabled: false                # opt-in: off by default in examples, on in code defaults
+  repo: "siberianlove/llm-gateway"
+  check_interval_secs: 21600    # 6h; minimum 60

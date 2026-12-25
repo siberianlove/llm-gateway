@@ -17,7 +17,8 @@
   .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
   .dot.green { background: var(--green); } .dot.red { background: var(--red); }
   .dot.yellow { background: var(--yellow); } .dot.gray { background: var(--gray); }
-  #meta { color: var(--muted); font-size: 12px; margin-left: auto; text-align: right; }
+  #head-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  #meta { color: var(--muted); font-size: 12px; text-align: right; }
   nav { display: flex; gap: 4px; padding: 8px 20px 0; border-bottom: 1px solid var(--border); background: var(--panel); }
   nav button { background: none; border: none; color: var(--muted); padding: 8px 14px; cursor: pointer; font-size: 13px; border-bottom: 2px solid transparent; }
   nav button.active { color: var(--text); border-bottom-color: var(--blue); }
@@ -62,13 +63,45 @@
   #login button { width: 100%; padding: 8px; background: #238636; border: none; border-radius: 6px; color: #fff; font-weight: 600; cursor: pointer; }
   #login .err { color: var(--red); font-size: 12px; margin-bottom: 8px; display: none; }
   footer { color: var(--muted); font-size: 11px; padding: 16px 20px; text-align: center; }
+  /* Self-update pill (ADR-026): a compact control in the header next to the
+     version/uptime line, driven by the `update` snapshot in /admin/status.
+     The pill shows the state machine's phase; clicking it opens a small menu
+     with the release notes and the action buttons - the only mutation
+     surface the dashboard exposes. */
+  #update-wrap { position: relative; display: none; align-items: center; }
+  #update-pill { padding: 4px 12px; border-radius: 14px; border: 1px solid var(--blue); background: rgba(88, 166, 255, .12); color: var(--blue); font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+  #update-pill:hover { background: rgba(88, 166, 255, .25); }
+  #update-pill.warn { border-color: var(--yellow); background: rgba(210, 153, 34, .12); color: var(--yellow); }
+  #update-pill.warn:hover { background: rgba(210, 153, 34, .25); }
+  #update-pill.err { border-color: var(--red); background: rgba(248, 81, 73, .12); color: var(--red); }
+  #update-pill.err:hover { background: rgba(248, 81, 73, .25); }
+  #update-pill.muted { border-color: var(--border); background: var(--bg); color: var(--muted); cursor: default; }
+  #update-menu { position: absolute; top: calc(100% + 10px); right: 0; display: none; width: 360px; max-width: 85vw; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; font-size: 13px; z-index: 20; box-shadow: 0 8px 24px rgba(1, 4, 9, .5); }
+  #update-menu .upd-line { margin-bottom: 4px; }
+  #update-menu .upd-muted { color: var(--muted); }
+  #update-menu .upd-err { color: var(--red); font-size: 12px; margin-bottom: 4px; word-break: break-word; }
+  #update-menu .upd-notes { max-height: 160px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px; white-space: pre-wrap; margin: 6px 0; color: var(--muted); }
+  #update-menu .upd-btns { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  #update-menu button { padding: 6px 14px; background: #238636; border: none; border-radius: 6px; color: #fff; font-weight: 600; cursor: pointer; font-size: 12px; }
+  #update-menu button.warn { background: var(--yellow); color: #0d1117; }
+  #update-menu button.ghost { background: none; border: 1px solid var(--border); color: var(--text); }
+  #update-menu button.ghost:hover { border-color: var(--muted); }
+  /* Last on purpose: equal specificity, so :disabled must beat .warn/.ghost. */
+  #update-menu button:disabled { background: var(--border); color: var(--muted); cursor: default; }
 </style>
 </head>
 <body>
 <header>
   <span id="health-dot" class="dot gray"></span>
   <h1>Rust LLM Gateway</h1>
-  <div id="meta">loading&hellip;</div>
+  <div id="head-right">
+    <!-- Self-update pill (ADR-026): the state indicator + actions menu. -->
+    <div id="update-wrap">
+      <button id="update-pill" type="button"></button>
+      <div id="update-menu"></div>
+    </div>
+    <div id="meta">loading&hellip;</div>
+  </div>
 </header>
 <nav>
   <button data-view="overview" class="active">Overview</button>
@@ -123,7 +156,7 @@
     <div id="aliases-table"></div>
   </section>
 </main>
-<footer>read-only dashboard &middot; data: /admin/status &middot; refreshes every 2s</footer>
+<footer>dashboard &middot; data: /admin/status &middot; refreshes every 2s</footer>
 
 <div id="login" style="display:none">
   <div class="box">
@@ -330,6 +363,124 @@ function renderProfiles() {
     : '<div class="empty">No aliases.</div>';
 }
 
+// Self-update pill (ADR-026): rendered from the `update` snapshot that
+// /admin/status carries. The pill in the header shows the phase; clicking it
+// opens a menu with the release notes and the action buttons - the only
+// mutation surface the dashboard exposes (every action goes through
+// /admin/update/*). The menu is only rebuilt when the phase changes, so
+// scrolling the notes is not disturbed by the 2s poll.
+let updateMenuOpen = false, updateMenuPhase = null;
+
+function renderUpdates() {
+  const wrap = $("update-wrap");
+  const pill = $("update-pill");
+  const u = (statusData && statusData.update) || null;
+  if (!u || !u.enabled) { wrap.style.display = "none"; return; }
+  wrap.style.display = "flex";
+
+  let label = "", cls = "", clickable = true;
+  switch (u.phase) {
+    case "idle": label = "check for updates"; cls = "muted"; break;
+    case "up_to_date": label = "\u2713 up to date"; cls = "muted"; break;
+    case "checking": label = "checking\u2026"; cls = "muted"; clickable = false; break;
+    case "downloading": {
+      const pct = u.total_bytes
+        ? " " + Math.round(((u.received_bytes || 0) / u.total_bytes) * 100) + "%"
+        : "";
+      label = "downloading" + pct + "\u2026"; cls = "muted"; clickable = false; break;
+    }
+    case "installing": label = "installing\u2026"; cls = "muted"; clickable = false; break;
+    case "available": label = "v" + (u.latest_version || "?") + " available"; break;
+    case "ready": label = "install v" + (u.latest_version || "?"); cls = "warn"; break;
+    default: label = "update\u2026"; cls = "muted";
+  }
+  if (u.last_error) { label = "update failed"; cls = "err"; }
+  pill.className = cls;
+  pill.textContent = label;
+  pill.style.cursor = clickable ? "pointer" : "default";
+  pill.onclick = clickable ? toggleUpdateMenu : null;
+  if (!clickable && updateMenuOpen) closeUpdateMenu();
+  if (updateMenuOpen && updateMenuPhase !== u.phase) {
+    updateMenuPhase = u.phase;
+    renderUpdateMenu(u);
+  }
+}
+
+function toggleUpdateMenu() {
+  if (updateMenuOpen) { closeUpdateMenu(); return; }
+  const u = statusData && statusData.update;
+  if (!u) return;
+  updateMenuOpen = true;
+  updateMenuPhase = u.phase;
+  renderUpdateMenu(u);
+  $("update-menu").style.display = "block";
+}
+
+function closeUpdateMenu() {
+  updateMenuOpen = false;
+  $("update-menu").style.display = "none";
+}
+
+function renderUpdateMenu(u) {
+  let html = `<div class="upd-line">running v${esc(u.current_version)}`;
+  if (u.latest_version) html += ` &middot; latest <b>v${esc(u.latest_version)}</b>`;
+  html += "</div>";
+  if (u.last_checked_unix) {
+    html += `<div class="upd-line upd-muted">checked ${fmtAgo(Date.now() - u.last_checked_unix * 1000)}</div>`;
+  }
+  if (u.last_error) html += `<div class="upd-err">${esc(u.last_error)}</div>`;
+  if (u.phase === "downloading") {
+    const got = u.received_bytes ?? 0, total = u.total_bytes;
+    html += `<div class="upd-line">${total ? `${got} / ${total} bytes` : `${got} bytes`}</div>`;
+  }
+  if (u.notes && (u.phase === "available" || u.phase === "ready")) {
+    html += `<pre class="upd-notes">${esc(u.notes)}</pre>`;
+  }
+  const can = {
+    check: ["idle", "up_to_date", "available"].includes(u.phase),
+    download: u.phase === "available",
+    install: u.phase === "ready",
+  };
+  html += '<div class="upd-btns">';
+  html += `<button data-act="check" class="ghost" ${can.check ? "" : "disabled"}>Check now</button>`;
+  html += `<button data-act="download" ${can.download ? "" : "disabled"}>Download</button>`;
+  html += `<button data-act="install" class="warn" ${can.install ? "" : "disabled"}>Install &amp; restart</button>`;
+  html += "</div>";
+  const menu = $("update-menu");
+  menu.innerHTML = html;
+  menu.querySelectorAll(".upd-btns button:not([disabled])").forEach((b) => {
+    b.onclick = () => updateAction(b.dataset.act);
+  });
+}
+
+// Close the menu on any outside click or Escape.
+document.addEventListener("click", (e) => {
+  if (updateMenuOpen && !$("update-wrap").contains(e.target)) closeUpdateMenu();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeUpdateMenu(); });
+
+// Fire one update action; the state machine reports progress through
+// /admin/status on the next poll, so a short refresh loop is enough.
+async function updateAction(act) {
+  if (act === "install") {
+    const v = (statusData.update && statusData.update.latest_version) || "";
+    if (!confirm(`Install ${v} and restart the gateway?\nIn-flight requests are drained first.`)) return;
+  }
+  const paths = { check: "/admin/update/check", download: "/admin/update/download", install: "/admin/update/install" };
+  try {
+    const r = await fetch(paths[act], { method: "POST", headers: tok() ? { Authorization: "Bearer " + tok() } : {} });
+    if (r.status === 401) { showLogin(); return; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  } catch (e) {
+    renderUpdateMenu(statusData.update); // refresh the menu with the new error state
+    const menu = $("update-menu");
+    menu.insertAdjacentHTML("afterbegin", `<div class="upd-err">action failed: ${esc(e.message)}</div>`);
+  }
+  setTimeout(refresh, 300);
+  setTimeout(refresh, 1500);
+}
+
 function render() {
   const s = statusData;
   const backends = (s && s.backends) || [];
@@ -362,6 +513,7 @@ function render() {
   renderActive();
   renderActivity();
   renderProfiles();
+  renderUpdates();
 }
 
 async function refresh() {

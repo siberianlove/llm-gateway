@@ -97,6 +97,10 @@ pub async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "active_requests": snap.active_requests,
         "queue": snap.queue,
         "recent": snap.recent,
+        // Self-update state machine snapshot (ADR-026): the dashboard polls
+        // this like everything else; the endpoints below are the only way
+        // to drive it.
+        "update": state.update.state().await,
     });
     (StatusCode::OK, Json(body))
 }
@@ -191,7 +195,7 @@ mod tests {
     use crate::api::router;
     use crate::config::{
         AdminConfig, BackendConfig, DefaultsConfig, EndpointConfig, GatewayConfig, HealthConfig,
-        MaxParallel, ProfileConfig, ServerConfig, Strategy,
+        MaxParallel, ProfileConfig, ServerConfig, Strategy, UpdatesConfig,
     };
     use crate::monitor::{NodeHealth, NodeStates};
     use crate::scheduler;
@@ -254,6 +258,12 @@ mod tests {
             backends,
             profiles,
             aliases: HashMap::new(),
+            // ADR-026: disabled in tests - the update endpoints must never
+            // reach the network from a test run.
+            updates: UpdatesConfig {
+                enabled: false,
+                ..Default::default()
+            },
         }
     }
 
@@ -273,7 +283,7 @@ mod tests {
             token.clone(),
             Duration::from_millis(10),
         );
-        let state = AppState::new(config, handle, states);
+        let state = AppState::new(config, handle, states, token);
         let app = router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

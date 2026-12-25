@@ -19,6 +19,18 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 bytes = "1"
 url = "2"
+# Self-update (ADR-026): SHA-256 verification of downloaded release assets.
+sha2 = "0.11"
+
+# Self-update (ADR-026): release artifacts are .tar.gz on unix, .zip on
+# Windows - extraction stays target-scoped so neither archive format is
+# compiled into the other platform's binary.
+[target.'cfg(unix)'.dependencies]
+flate2 = "1.1"
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+zip = "9.10"
 
 [profile.release]
 lto = "thin"

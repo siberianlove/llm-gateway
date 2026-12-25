@@ -12,6 +12,7 @@ pub mod chat;
 pub mod errors;
 pub mod metrics;
 pub mod ui;
+pub mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,12 +25,14 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::BackendClient;
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
 use crate::monitor::NodeStates;
 use crate::scheduler::SchedulerHandle;
+use crate::update::UpdateManager;
 
 /// Upstream connect timeout. Generations are long-lived, so no read timeout
 /// is applied; streaming backpressure handles stalls.
@@ -44,17 +47,31 @@ pub struct AppState {
     pub backend: BackendClient,
     /// Gateway start instant (uptime for /admin/status and /metrics).
     pub started_at: Instant,
+    /// Self-update state machine (ADR-026): the update admin endpoints and
+    /// the periodic checker drive it; /admin/status embeds its snapshot.
+    pub update: Arc<UpdateManager>,
+    /// Gateway shutdown token: cancelled on ctrl-c/SIGTERM, and by the
+    /// update-install action (ADR-026) to drain and exit.
+    pub shutdown: CancellationToken,
     next_request_id: AtomicU64,
 }
 
 impl AppState {
-    pub fn new(config: Arc<GatewayConfig>, scheduler: SchedulerHandle, states: NodeStates) -> Self {
+    pub fn new(
+        config: Arc<GatewayConfig>,
+        scheduler: SchedulerHandle,
+        states: NodeStates,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let update = Arc::new(UpdateManager::new(config.updates.clone()));
         Self {
             config,
             scheduler,
             states,
             backend: BackendClient::new(UPSTREAM_CONNECT_TIMEOUT),
             started_at: Instant::now(),
+            update,
+            shutdown,
             next_request_id: AtomicU64::new(1),
         }
     }
@@ -103,6 +120,12 @@ pub fn router(state: AppState) -> Router {
         // chained gateway can read real downstream capacity with the same
         // bearer/loopback rule as /admin/* and /metrics.
         .route("/slots", get(admin::slots))
+        // Self-update actions (ADR-026): the only mutation endpoints in the
+        // admin subtree. Check/download/install are all operator-initiated;
+        // the state machine itself lives in `crate::update::UpdateManager`.
+        .route("/admin/update/check", post(update::check))
+        .route("/admin/update/download", post(update::download))
+        .route("/admin/update/install", post(update::install))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin::require_admin,

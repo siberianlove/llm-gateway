@@ -1028,6 +1028,10 @@ mod tests {
             backends,
             profiles,
             aliases: HashMap::new(),
+            updates: crate::config::UpdatesConfig {
+                enabled: false,
+                ..Default::default()
+            },
         })
     }
 
