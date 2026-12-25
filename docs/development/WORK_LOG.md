@@ -1288,3 +1288,20 @@ provenance); extracted macos-aarch64 archive -> `llm-gateway 0.3.4`.
 **Release (v0.3.5):** tag `v0.3.5` at `b759c2f` (bump commit); release run 51759651133 green on the first attempt this time (~13 min; `macos-aarch64` waited ~10 min for a runner but needed no re-run, unlike v0.3.4's 5 attempts). Published 2026-12-25: 6 platform archives + `SHA256SUMS.txt`; checksums verified 6/6; build-provenance attestations verified 6/6 (`gh attestation verify`); extracted `macos-aarch64` archive -> `llm-gateway 0.3.5`. Auto-generated release notes include the ADR-026 commits.
 
 **Next action:** none - v0.3.5 released, attested, and smoke-tested; repo clean. Next development work starts from a fresh Session 30.
+
+## Session 30 - Minimal multi-arch Docker images (ADR-027) (2026-12-25)
+
+**Request (user):** add building and publishing of minimal Docker images for all architectures so the gateway can be run via Docker without installation.
+
+**ADR-027 (`docs/development/DECISIONS.md`); `Dockerfile` + `.dockerignore` + `.github/workflows/docker.yml`:**
+- Image: two-stage `rust:1-alpine` (musl) builder -> `FROM scratch`. Final image contains only the statically linked binary + CA bundle (`ca-certificates.crt` from the builder) + writable `/tmp` (`--chmod=1777`); no shell, libc, or package manager. Runs as `USER 65534:65534` (nobody), `EXPOSE 8080`, `ENTRYPOINT ["/llm-gateway"]`, `CMD ["--config", "/etc/llm-gateway/gateway.yaml"]`. rustls + `rustls-native-certs` need no OpenSSL - just the CA bundle. No `HEALTHCHECK` (scratch has no shell): liveness is `GET /healthz` from outside.
+- Dependency warm-up: a stub-crate `cargo build --release --locked` layer before copying real sources so the registry/deps cache survives source edits.
+- Pitfall (fixed): BuildKit copies sources with old mtimes, so cargo's mtime fingerprint skips the rebuild and the stub binary lands in the image (726 kB image, empty `--version`). Fix: `RUN find src -type f -exec touch {} +` before the final build.
+- Workflow `Docker`: native runner matrix (no QEMU) - `ubuntu-latest` for linux/amd64, `ubuntu-24.04-arm` for linux/arm64, mirroring release.yml. Push happens only on `v*` tags: build jobs push by digest, a merge job assembles the multi-arch manifest and moves `<version>`, `<major>.<minor>`, `latest`. Pushes to main / PRs build-check only, no publish, no cache write. Image: `ghcr.io/siberianlove/llm-gateway`. Permissions `contents: read` + `packages: write`, auth via `GITHUB_TOKEN`.
+- Container config example (README): `bind: "0.0.0.0:8080"` + `admin.token_env: LLM_GATEWAY_ADMIN_TOKEN` (non-loopback bind requires the token), `updates.enabled: false` - the image is the unit of update. Note: `docker run` arguments replace `CMD`, so flag overrides need an explicit `-c /etc/llm-gateway/gateway.yaml`.
+
+**Verification (local, both platforms):** arm64 image 10.7 MB, amd64 (cross-built on the arm64 host) 11.7 MB. `--version` -> `llm-gateway 0.3.5` on both; `ldd` -> "Not a valid dynamic program" (static musl). `--check-config` with the example config -> "config OK: 3 backend(s), 3 profile(s)". Runtime smoke (arm64): `/healthz` -> ok; `/v1/models` -> 200 with profiles; `/admin/status` -> 401 without bearer, 200 with `LLM_GATEWAY_ADMIN_TOKEN`; SIGTERM -> drain -> exit 0. All three workflow YAMLs parse clean. GHCR package visibility (Public) to be confirmed once after the first `v*` publish.
+
+**Docs:** README `## Docker` section (pull/run/tags/liveness) + release-section link; ADR-027; PROJECT_STATE status/bullet/phase/next-action; ACCEPTANCE A-37; TEST_MATRIX Docker row.
+
+**Next action:** commit on main (CI green required); first GHCR publish happens with the next `v*` tag - then check the package visibility is Public.

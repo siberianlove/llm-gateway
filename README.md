@@ -50,6 +50,49 @@ The server binds to `127.0.0.1:8080` by default (see `server.bind`). On
 `SIGTERM`/`SIGINT` it drains gracefully within `server.shutdown_grace`
 (default 30s): in-flight requests finish, the queued backlog is discarded.
 
+## Docker
+
+Minimal multi-arch images (`linux/amd64`, `linux/arm64`) are published to
+GHCR on every `v*` tag - run the gateway with Docker, no install needed:
+
+```sh
+docker pull ghcr.io/siberianlove/llm-gateway:latest
+```
+
+The image is `scratch`-based: a static musl binary + CA certificates, no
+shell, runs as unprivileged UID 65534, ~11 MB. Mount your config read-only;
+the container's default config path is `/etc/llm-gateway/gateway.yaml`:
+
+```yaml
+# gateway.yaml - container posture:
+server:
+  bind: "0.0.0.0:8080"       # inside a container 127.0.0.1 is unreachable
+admin:
+  token_env: "LLM_GA...OKEN"
+updates:
+  enabled: false             # the image is the update unit, not self-update
+```
+
+```sh
+docker run -d --name llm-gateway \
+  -p 8080:8080 \
+  -v "$PWD/gateway.yaml:/etc/llm-gateway/gateway.yaml:ro" \
+  -e LLM_GATEWAY_ADMIN_TOKEN='***' \
+  ghcr.io/siberianlove/llm-gateway:latest
+```
+
+A non-loopback bind requires an admin token (config validation rejects it
+otherwise), so `/admin/*`, `/ui` and `/metrics` stay protected - pass the
+token via the environment. Notes:
+
+- Tags: `<version>` (e.g. `0.4.0`), `<major>.<minor>`, `latest` - published
+  on `v*` tags only; pushes to `main` are build checks.
+- Liveness: `GET /healthz` (the scratch image ships no shell for a Docker
+  `HEALTHCHECK`).
+- Args passed to `docker run` replace the default CMD - pass `-c` explicitly
+  when overriding flags, e.g.
+  `docker run ... ghcr.io/siberianlove/llm-gateway:latest --check-config -c /etc/llm-gateway/gateway.yaml`.
+
 ## Endpoints
 
 | Path | Method | Auth | Purpose |
@@ -222,6 +265,9 @@ the archives plus a `SHA256SUMS.txt` to a GitHub Release:
 Releases: <https://github.com/siberianlove/llm-gateway/releases>. Binaries
 are unsigned (no notarization/codesigning); verify against `SHA256SUMS.txt`.
 
+The same `v*` tag also runs `.github/workflows/docker.yml`, publishing the
+minimal multi-arch container image to GHCR (see [Docker](#docker)).
+
 ## Project status & checkpoints
 
 This project is developed against a checkpoint protocol. The authoritative,
@@ -229,7 +275,7 @@ up-to-date records live in [`docs/development/`](docs/development/):
 
 - `PROJECT_STATE.md` — current phase, status, exact resume instructions.
 - `IMPLEMENTATION_PLAN.md` — phase table and requirement→module mapping.
-- `DECISIONS.md` — ADR-001…ADR-019 (architecture and security decisions).
+- `DECISIONS.md` — ADR-001…ADR-027 (architecture and security decisions).
 - `WORK_LOG.md` — per-session work log.
 - `TEST_MATRIX.md` — requirement→test coverage.
 - `ACCEPTANCE.md` — acceptance checklist.
