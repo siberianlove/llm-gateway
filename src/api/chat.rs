@@ -517,6 +517,11 @@ async fn wait_for_backend(
                 Some(SubmitEvent::TimedOut) => Err(GatewayError::Timeout {
                     which: TimeoutKind::QueueWait,
                 }),
+                // ADR-028: the backend(s) that could serve this request
+                // were suspended by process management.
+                Some(SubmitEvent::Suspended { retry_after_secs }) => {
+                    Err(GatewayError::BackendSuspended { retry_after_secs })
+                }
                 _ => Err(GatewayError::ShuttingDown),
             }
         }
@@ -533,6 +538,9 @@ fn reject_to_error(reason: crate::types::RejectReason) -> GatewayError {
             retry_after_secs: 5,
         },
         R::ShuttingDown => GatewayError::ShuttingDown,
+        R::AllTargetsSuspended { retry_after_secs } => {
+            GatewayError::BackendSuspended { retry_after_secs }
+        }
         R::UnknownProfile => GatewayError::Internal {
             message: "profile became unroutable after validation".into(),
         },
@@ -872,6 +880,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 
@@ -911,6 +920,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            fullscreen: crate::config::FullscreenConfig::default(),
         }
     }
 

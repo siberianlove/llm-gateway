@@ -89,6 +89,26 @@ impl Queue {
         self.entries.remove(pos)
     }
 
+    /// ADR-028: remove and return every entry matching `pred`, preserving
+    /// queue order among the removed entries. Used when a backend is
+    /// suspended and its queued work must be failed (drop/redirect policy).
+    pub fn extract_matching<F: FnMut(&QueueEntry) -> bool>(
+        &mut self,
+        mut pred: F,
+    ) -> Vec<QueueEntry> {
+        let mut doomed = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        for e in self.entries.drain(..) {
+            if pred(&e) {
+                doomed.push(e);
+            } else {
+                kept.push_back(e);
+            }
+        }
+        self.entries = kept;
+        doomed
+    }
+
     pub fn contains(&self, id: RequestId) -> bool {
         self.entries.iter().any(|e| e.req.id == id)
     }
@@ -247,6 +267,28 @@ mod tests {
             requires_vision: false,
             reply: None,
         })
+    }
+
+    #[test]
+    fn extract_matching_removes_matches_in_order() {
+        let mut q = Queue::new(64);
+        for (i, priority) in [(1, 0), (2, 5), (3, 0), (4, 5)] {
+            assert!(q.push(
+                req(i, priority, None, Duration::from_secs(60)),
+                WaitReason::NoCapacity,
+                Instant::now()
+            ));
+        }
+        // Fail everything with priority 5 (requests 2 and 4), FIFO order.
+        let doomed = q.extract_matching(|e| e.req.priority == 5);
+        let ids: Vec<u64> = doomed.iter().map(|e| e.req.id).collect();
+        assert_eq!(ids, vec![2, 4]);
+        assert_eq!(q.len(), 2);
+        assert!(q.contains(1) && q.contains(3));
+        // A predicate matching nothing leaves the queue untouched.
+        let none = q.extract_matching(|_| false);
+        assert!(none.is_empty());
+        assert_eq!(q.len(), 2);
     }
 
     #[test]

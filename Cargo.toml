@@ -6,7 +6,7 @@ description = "OpenAI-compatible gateway in front of multiple llama.cpp nodes"
 license = "MIT"
 
 [dependencies]
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 axum = { version = "0.8", features = ["json"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "rustls-native-certs"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,9 +28,18 @@ sha2 = "0.11"
 [target.'cfg(unix)'.dependencies]
 flate2 = "1.1"
 tar = "0.4"
+# ADR-028: graceful termination of managed child processes (SIGTERM to the
+# child's process group, SIGKILL escalation after the stop timeout).
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 zip = "9.10"
+
+[features]
+# Best-effort Linux fullscreen detection via X11 (_NET_WM_STATE_FULLSCREEN).
+# Off by default so normal builds never link libX11; enable on X11 desktops.
+# Wayland sessions are not covered (compositors hide fullscreen state).
+fullscreen-x11 = []
 
 [profile.release]
 lto = "thin"

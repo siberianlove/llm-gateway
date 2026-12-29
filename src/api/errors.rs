@@ -30,6 +30,9 @@ impl ApiErrorResponse {
             }
             GatewayError::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, None),
             GatewayError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, Some(5)),
+            GatewayError::BackendSuspended { retry_after_secs } => {
+                (StatusCode::SERVICE_UNAVAILABLE, Some(*retry_after_secs))
+            }
             GatewayError::Timeout {
                 which: TimeoutKind::QueueWait,
             } => (StatusCode::GATEWAY_TIMEOUT, None),

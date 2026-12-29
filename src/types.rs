@@ -35,6 +35,10 @@ pub enum RequestState {
     Cancelled,
     /// Terminal: queue wait or total request deadline expired.
     TimedOut,
+    /// Terminal: the backend(s) that could serve this request were
+    /// suspended by process management (ADR-028) and the work could not
+    /// be rerouted.
+    Suspended,
 }
 
 /// Why a request is waiting instead of dispatched. Surfaced in the dashboard.
@@ -116,6 +120,10 @@ pub enum SubmitEvent {
     Cancelled,
     /// A queued request's deadline expired.
     TimedOut,
+    /// ADR-028: a queued request was failed because the backend that could
+    /// serve it was suspended (process stopped by process management).
+    /// `retry_after_secs` feeds the `Retry-After` hint for client backoff.
+    Suspended { retry_after_secs: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +137,9 @@ pub enum RejectReason {
     ShuttingDown,
     /// Unknown model/profile id (also covers unroutable profiles).
     UnknownProfile,
+    /// ADR-028: every backend that could serve the request's profile is
+    /// suspended (managed process stopped/stopping). Retryable.
+    AllTargetsSuspended { retry_after_secs: u64 },
 }
 
 /// Terminal result of an upstream call, reported back to the scheduler.

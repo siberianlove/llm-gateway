@@ -136,6 +136,7 @@ mod tests {
                 check_slots_before_dispatch: false,
                 probe_slots_interval: true,
                 multimodal: None,
+                process: None,
             }],
             profiles: vec![ProfileConfig {
                 id: "p1".into(),
@@ -151,6 +152,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            fullscreen: crate::config::FullscreenConfig::default(),
         }
     }
 

@@ -19,7 +19,9 @@ mod api;
 mod backend;
 mod config;
 mod error;
+mod fullscreen;
 mod monitor;
+mod process;
 mod scheduler;
 #[cfg(test)]
 mod testutil;
@@ -146,7 +148,25 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
         Duration::from_millis(100),
     );
 
-    let app_state = api::AppState::new(config.clone(), scheduler_handle, states, shutdown.clone());
+    // ADR-028: managed process lifecycle. Backends with a `process` block
+    // are owned as child processes; the fullscreen watchdog (when enabled)
+    // pauses/resumes them together. Autostart spawns supervisors but does
+    // not wait for readiness — the monitor's health probes gate dispatch.
+    let process_manager = process::ProcessManager::new(
+        &config,
+        states.clone(),
+        scheduler_handle.clone(),
+        shutdown.clone(),
+    );
+    process_manager.autostart().await;
+    let _watchdog = fullscreen::spawn_watchdog(
+        Arc::clone(&process_manager),
+        &config.fullscreen,
+        shutdown.clone(),
+    );
+
+    let app_state = api::AppState::new(config.clone(), scheduler_handle, states, shutdown.clone())
+        .with_process(Arc::clone(&process_manager));
     // The update state machine shared with the API layer (ADR-026): the
     // periodic checker and /admin/update/* endpoints drive the same instance.
     let update_manager = app_state.update.clone();
@@ -167,6 +187,7 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
     let sched_join = Some(scheduler_join);
     let monitor_join = Some(monitor_join);
     let shutdown2 = shutdown.clone();
+    let process_manager2 = Arc::clone(&process_manager);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let ctrl_c = async {
@@ -193,6 +214,14 @@ async fn run(cfg: GatewayConfig) -> Result<(), String> {
                 _ = shutdown2.cancelled() => {},
             }
             tracing::info!("shutdown signal received; draining");
+            // ADR-028: stop managed child processes FIRST, with their
+            // graceful sequence (suspend -> on_stop policy -> bounded
+            // drain -> terminate). The shared token would make the
+            // supervisors kill their children immediately, skipping the
+            // drain; shutdown_all also freezes the manager so a watchdog
+            // Resume cannot resurrect a process mid-shutdown. Bounded by
+            // the server grace.
+            let _ = tokio::time::timeout(grace, process_manager2.shutdown_all()).await;
             // Stop accepting new work: the scheduler cancels its queued
             // backlog and refuses new submissions; the monitor stops probing.
             shutdown2.cancel();

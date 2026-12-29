@@ -68,6 +68,9 @@ pub enum GatewayError {
     PayloadTooLarge { limit_bytes: u64 },
     /// Gateway is shutting down; retryable.
     ShuttingDown,
+    /// ADR-028: the backend(s) that could serve this request are suspended
+    /// (managed process stopped/stopping); retryable with backoff.
+    BackendSuspended { retry_after_secs: u64 },
     /// Queue wait or total request timeout expired.
     Timeout { which: TimeoutKind },
     /// Client cancelled the request.
@@ -132,6 +135,13 @@ impl GatewayError {
                 "server_error",
             )
             .with_code("shutting_down"),
+            GatewayError::BackendSuspended { retry_after_secs } => ApiError::new(
+                format!(
+                    "The backend serving this request is stopped or restarting; retry after {retry_after_secs}s"
+                ),
+                "server_error",
+            )
+            .with_code("backend_suspended"),
             GatewayError::Timeout { which } => {
                 let (msg, code) = match which {
                     TimeoutKind::QueueWait => {
@@ -168,6 +178,7 @@ impl GatewayError {
             GatewayError::QueueFull { .. }
                 | GatewayError::SessionPendingLimit { .. }
                 | GatewayError::ShuttingDown
+                | GatewayError::BackendSuspended { .. }
                 | GatewayError::Timeout { .. }
                 | GatewayError::UpstreamUnreachable { .. }
         )

@@ -45,6 +45,40 @@ const DEFAULT_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// `Retry-After` advertised with queue-full rejections (ADR-008).
 const QUEUE_FULL_RETRY_AFTER_SECS: u64 = 5;
+/// ADR-028: `Retry-After` hint delivered when a request is failed because
+/// its backend(s) are suspended. A managed process needs at least the
+/// fullscreen debounce plus model load time to come back, so the hint is
+/// deliberately generous.
+pub const SUSPENDED_RETRY_AFTER_SECS: u64 = 30;
+
+/// ADR-028: what happens to *queued* requests when a backend is suspended.
+/// In-flight requests are never touched by suspension itself (they finish
+/// or die with the process; ADR-009 forbids moving committed streams).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedAction {
+    /// Leave the queue alone: entries keep waiting (they may still be
+    /// rerouted to other eligible backends by normal dispatch, or fail on
+    /// their own deadlines). Used by the `drain` policy.
+    Keep,
+    /// Fail queued entries whose profile has no other dispatchable target
+    /// (they cannot run until the process returns). Entries with an
+    /// alternative stay queued and get rerouted by normal dispatch. Used
+    /// by the `redirect` policy.
+    FailUnroutable,
+    /// Fail every queued entry that targets this backend (among its
+    /// profile's targets). Used by the `drop` policy.
+    FailAll,
+}
+
+/// ADR-028: outcome of a suspension, for logs/tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SuspendReport {
+    /// Requests assigned to the backend at suspension time (left to finish
+    /// or die with the process).
+    pub in_flight: usize,
+    /// Queued requests failed by the suspension.
+    pub queued_failed: usize,
+}
 
 #[derive(Debug)]
 pub enum SchedulerCommand {
@@ -71,6 +105,15 @@ pub enum SchedulerCommand {
     Yield { id: RequestId },
     /// Consistent read-only snapshot for dashboard/admin.
     Snapshot(oneshot::Sender<Snapshot>),
+    /// ADR-028: suspend a backend (its managed process is being stopped or
+    /// is stopped): it is no longer dispatchable, and per `action` pending
+    /// work is kept, failed-if-unroutable, or failed outright. The report
+    /// comes back through `reply`.
+    SuspendBackend {
+        backend: BackendId,
+        action: QueuedAction,
+        reply: oneshot::Sender<SuspendReport>,
+    },
     /// Begin draining: stop accepting, cancel the queued backlog.
     Shutdown,
 }
@@ -348,6 +391,27 @@ impl Scheduler {
             return;
         }
 
+        // ADR-028: when every backend that could serve this profile is
+        // suspended (managed process stopped/stopping), fail fast instead
+        // of queueing work that cannot run until a restart.
+        {
+            let profile = self.config.resolve_profile(&req.profile).unwrap();
+            if !profile.targets.is_empty()
+                && profile
+                    .targets
+                    .iter()
+                    .all(|t| snap.get(t).map(|s| s.suspended).unwrap_or(false))
+            {
+                Self::send_event(
+                    &req,
+                    SubmitEvent::Rejected(RejectReason::AllTargetsSuspended {
+                        retry_after_secs: SUSPENDED_RETRY_AFTER_SECS,
+                    }),
+                );
+                return;
+            }
+        }
+
         if self.queue.is_full() {
             Self::send_event(
                 &req,
@@ -568,6 +632,91 @@ impl Scheduler {
         warn!(request_id = entry.req.id, "queued request timed out");
     }
 
+    /// ADR-028: suspend a backend and apply `action` to its queued work.
+    /// In-flight requests are counted but left alone (they finish or die
+    /// with the process). Suspension is orthogonal to probe health: the
+    /// monitor keeps probing, and only the process manager clears the flag.
+    async fn handle_suspend_backend(
+        &mut self,
+        backend: BackendId,
+        action: QueuedAction,
+        reply: oneshot::Sender<SuspendReport>,
+    ) {
+        self.states.set_suspended(&backend, true).await;
+
+        let in_flight = self
+            .assigned
+            .values()
+            .filter(|a| a.backend == backend)
+            .count();
+
+        let mut queued_failed = 0;
+        if !matches!(action, QueuedAction::Keep) {
+            let snap = self.states.snapshot().await;
+            let config = self.config.clone();
+            let now = Instant::now();
+            // Same disjoint-capture pattern as `dispatch_pass`: the closure
+            // touches only the cloned config; the receiver is `self.queue`.
+            let doomed = self.queue.extract_matching(|entry| {
+                let Some(profile) = config.resolve_profile(&entry.req.profile) else {
+                    return false;
+                };
+                match action {
+                    QueuedAction::FailAll => profile.targets.contains(&backend),
+                    QueuedAction::FailUnroutable => {
+                        // No other dispatchable target for this profile.
+                        !profile
+                            .targets
+                            .iter()
+                            .any(|t| snap.get(t).map(|s| s.dispatchable()).unwrap_or(false))
+                    }
+                    QueuedAction::Keep => false,
+                }
+            });
+            for entry in doomed {
+                self.fail_queued(entry, now);
+                queued_failed += 1;
+            }
+        }
+
+        info!(
+            backend = %backend,
+            ?action,
+            in_flight,
+            queued_failed,
+            "backend suspended by process management"
+        );
+        let _ = reply.send(SuspendReport {
+            in_flight,
+            queued_failed,
+        });
+    }
+
+    /// Emit the terminal `Suspended` event and activity entry for a queued
+    /// request failed because its backend(s) are suspended (ADR-028).
+    fn fail_queued(&mut self, mut entry: QueueEntry, now: Instant) {
+        if let Some(tx) = entry.req.reply.take() {
+            let _ = tx.send(SubmitEvent::Suspended {
+                retry_after_secs: SUSPENDED_RETRY_AFTER_SECS,
+            });
+        }
+        self.push_activity(ActivityEntry {
+            request_id: entry.req.id,
+            profile: entry.req.profile.clone(),
+            backend: None,
+            session_label: entry.req.session.as_deref().map(affinity::redacted_label),
+            state: RequestState::Suspended,
+            queued_ms: now.duration_since(entry.enqueued_at).as_millis() as u64,
+            total_ms: now.duration_since(entry.req.submitted_at).as_millis() as u64,
+            metrics: None,
+            finished_at: now,
+        });
+        warn!(
+            request_id = entry.req.id,
+            "queued request failed: backend suspended"
+        );
+    }
+
     /// Try to dispatch as many queued requests as current state allows.
     /// Each iteration: snapshot monitor state, pick the best eligible entry
     /// (aging + fairness + session gate), reserve atomically (single owner →
@@ -785,6 +934,31 @@ impl SchedulerHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// ADR-028: suspend a backend — it stops being dispatchable, and per
+    /// `action` its queued work is kept, failed-if-unroutable, or failed
+    /// outright. In-flight requests are left to finish or die with the
+    /// process. Returns the report (or a default one if the actor is gone).
+    pub async fn suspend_backend(
+        &self,
+        backend: impl Into<BackendId>,
+        action: QueuedAction,
+    ) -> SuspendReport {
+        let backend = backend.into();
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(SchedulerCommand::SuspendBackend {
+                backend,
+                action,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return SuspendReport::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     pub fn shutdown(&self) {
         let _ = self.tx.send(SchedulerCommand::Shutdown);
     }
@@ -888,6 +1062,13 @@ pub fn spawn(
                             // cancellation token fires or all senders drop.
                             sched.drain();
                         }
+                        Some(SchedulerCommand::SuspendBackend {
+                            backend,
+                            action,
+                            reply,
+                        }) => {
+                            sched.handle_suspend_backend(backend, action, reply).await;
+                        }
                     }
                 }
                 _ = ticker.tick() => {
@@ -961,6 +1142,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 
@@ -1032,6 +1214,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            fullscreen: crate::config::FullscreenConfig::default(),
         })
     }
 
@@ -1544,6 +1727,162 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), join)
             .await
             .unwrap();
+    }
+
+    // --- ADR-028: backend suspension by process management ---
+
+    #[tokio::test]
+    async fn suspend_fail_all_fails_queued_and_reports_in_flight() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1)],
+            vec![profile_cfg("p1", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        let mut rx1 = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx1).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+
+        let report = h.suspend_backend("b1", QueuedAction::FailAll).await;
+        assert_eq!(report.in_flight, 1, "in-flight request must be counted");
+        assert_eq!(report.queued_failed, 1);
+        match event(&mut rx2).await {
+            SubmitEvent::Suspended { retry_after_secs } => {
+                assert_eq!(retry_after_secs, SUSPENDED_RETRY_AFTER_SECS);
+            }
+            other => panic!("expected Suspended, got {other:?}"),
+        }
+        let snap = h.snapshot().await;
+        assert_eq!(snap.queued, 0);
+        assert!(states.is_suspended("b1").await);
+        // The failed request shows up in the activity ring as suspended.
+        assert!(
+            snap.recent.iter().any(
+                |a| a.entry.request_id == 2 && matches!(a.entry.state, RequestState::Suspended)
+            ),
+            "activity ring must record the suspended request"
+        );
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn suspend_keep_holds_queue_and_resume_reroutes_away() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 1)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+        // Same session: req1 gets the slot, req2 waits on the session gate
+        // even though b2 is free.
+        let mut rx1 = h.submit(test_request(1, "p1", Some("s"), Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx1).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let mut rx2 = h.submit(test_request(2, "p1", Some("s"), Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+
+        // `drain` policy: the queue is left untouched.
+        let report = h.suspend_backend("b1", QueuedAction::Keep).await;
+        assert_eq!(report.in_flight, 1);
+        assert_eq!(report.queued_failed, 0);
+        assert_eq!(h.snapshot().await.queued, 1);
+
+        // Completing req1 lets the dispatch pass route req2 to b2 —
+        // the suspended b1 is not dispatchable.
+        h.complete(1, Completion::Ok);
+        match event(&mut rx2).await {
+            SubmitEvent::Dispatched { backend } => assert_eq!(backend, "b2"),
+            other => panic!("expected Dispatched to b2, got {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn suspend_fail_unroutable_fails_entries_without_alternative() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 1)],
+            vec![profile_cfg("p1", &["b1", "b2"]), profile_cfg("p2", &["b1"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Unavailable).await;
+        // req1 (p1) takes b1; req2 (p1) and req3 (p2) queue — b2 is not
+        // dispatchable and p2 has no alternative at all.
+        let mut rx1 = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(
+            event(&mut rx1).await,
+            SubmitEvent::AcceptedAssigned { .. }
+        ));
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx2).await, SubmitEvent::AcceptedQueued));
+        let mut rx3 = h.submit(test_request(3, "p2", None, Duration::from_secs(60)));
+        assert!(matches!(event(&mut rx3).await, SubmitEvent::AcceptedQueued));
+
+        // `redirect` policy: both queued entries are unroutable (b2 is
+        // unavailable, p2 targets only b1), so both fail.
+        let report = h.suspend_backend("b1", QueuedAction::FailUnroutable).await;
+        assert_eq!(report.in_flight, 1);
+        assert_eq!(report.queued_failed, 2);
+        assert!(matches!(
+            event(&mut rx2).await,
+            SubmitEvent::Suspended { .. }
+        ));
+        assert!(matches!(
+            event(&mut rx3).await,
+            SubmitEvent::Suspended { .. }
+        ));
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn submit_rejected_when_all_targets_suspended() {
+        let cfg = make_config(
+            vec![backend_cfg("b1", 1, 1), backend_cfg("b2", 1, 1)],
+            vec![profile_cfg("p1", &["b1", "b2"])],
+            64,
+            8,
+        );
+        let (h, states, sd, join) = setup(cfg);
+        states.force_health("b1", NodeHealth::Healthy).await;
+        states.force_health("b2", NodeHealth::Healthy).await;
+        h.suspend_backend("b1", QueuedAction::Keep).await;
+        // One target still dispatchable: the submission goes right to b2.
+        let mut rx1 = h.submit(test_request(1, "p1", None, Duration::from_secs(60)));
+        match event(&mut rx1).await {
+            SubmitEvent::AcceptedAssigned { backend } => assert_eq!(backend, "b2"),
+            other => panic!("expected assignment to b2, got {other:?}"),
+        }
+        // Now every target is suspended: fast-fail instead of queueing.
+        h.suspend_backend("b2", QueuedAction::Keep).await;
+        let mut rx2 = h.submit(test_request(2, "p1", None, Duration::from_secs(60)));
+        match event(&mut rx2).await {
+            SubmitEvent::Rejected(RejectReason::AllTargetsSuspended { retry_after_secs }) => {
+                assert_eq!(retry_after_secs, SUSPENDED_RETRY_AFTER_SECS)
+            }
+            other => panic!("expected AllTargetsSuspended, got {other:?}"),
+        }
+        h.shutdown();
+        sd.cancel();
+        let _ = join.await;
     }
 
     #[tokio::test]

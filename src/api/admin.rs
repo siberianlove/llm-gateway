@@ -101,6 +101,13 @@ pub async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         // this like everything else; the endpoints below are the only way
         // to drive it.
         "update": state.update.state().await,
+        // ADR-028: managed process lifecycle (empty array when no backend
+        // declares a `process` block). Never contains child env or args.
+        "process": match &state.process {
+            Some(pm) => serde_json::to_value(pm.status().await)
+                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new())),
+            None => serde_json::Value::Array(Vec::new()),
+        },
     });
     (StatusCode::OK, Json(body))
 }
@@ -173,6 +180,17 @@ pub async fn config_dump(State(state): State<Arc<AppState>>) -> impl IntoRespons
             "metrics_path": b.metrics_path,
             // ADR-019/ADR-023: presence flag only — values are never rendered.
             "authorization_configured": b.endpoints.iter().any(|e| e.authorization.is_some()),
+            // ADR-028: managed-process summary. Command is rendered (a path
+            // is not a secret); args/env/cwd never are (env values may be
+            // API keys, args may embed them).
+            "process": b.process.as_ref().map(|p| json!({
+                "command": p.command,
+                "autostart": p.autostart,
+                "on_stop": format!("{:?}", p.on_stop).to_lowercase(),
+                "stop_timeout_secs": p.stop_timeout.as_secs(),
+                "drain_timeout_secs": p.drain_timeout.as_secs(),
+                "restart_on_crash": p.restart_on_crash,
+            })),
         })).collect::<Vec<_>>(),
         "profiles": c.profiles.iter().map(|p| json!({
             "id": p.id,
@@ -184,6 +202,13 @@ pub async fn config_dump(State(state): State<Arc<AppState>>) -> impl IntoRespons
             "queue_priority": p.queue_priority,
         })).collect::<Vec<_>>(),
         "aliases": c.aliases,
+        // ADR-028: fullscreen watchdog config (no secrets here).
+        "fullscreen": json!({
+            "enabled": c.fullscreen.enabled,
+            "poll_interval_ms": c.fullscreen.poll_interval.as_millis(),
+            "stable_secs": c.fullscreen.stable.as_secs(),
+            "exclude_processes": c.fullscreen.exclude_processes,
+        }),
         // admin.token intentionally omitted: no secrets in dumps (ADR-011).
     });
     (StatusCode::OK, Json(body))
@@ -231,6 +256,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 
@@ -264,6 +290,7 @@ mod tests {
                 enabled: false,
                 ..Default::default()
             },
+            fullscreen: crate::config::FullscreenConfig::default(),
         }
     }
 
@@ -291,6 +318,141 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    /// Like [`spawn_gateway`], but with an ADR-028 process manager attached
+    /// (the manager is built but nothing is autostarted).
+    async fn spawn_gateway_managed(cfg: GatewayConfig) -> String {
+        let config = Arc::new(cfg);
+        let ids: Vec<String> = config.backends.iter().map(|b| b.id.clone()).collect();
+        let states = NodeStates::new(&ids);
+        for id in &ids {
+            states.force_health(id, NodeHealth::Healthy).await;
+        }
+        let token = CancellationToken::new();
+        let (handle, _join) = scheduler::spawn(
+            config.clone(),
+            states.clone(),
+            None,
+            token.clone(),
+            Duration::from_millis(10),
+        );
+        let pm = crate::process::ProcessManager::new(
+            &config,
+            states.clone(),
+            handle.clone(),
+            token.clone(),
+        );
+        let state = AppState::new(config, handle, states, token).with_process(pm);
+        let app = router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// ADR-028: a process block renders as a sanitized summary in
+    /// /admin/config (command yes; args/env values never) and as an empty
+    /// `process` array in /admin/status when no manager is attached.
+    #[tokio::test]
+    async fn admin_config_renders_process_summary_without_secrets() {
+        let mut b = backend_cfg("b1", "http://127.0.0.1:9".into(), 1, 1);
+        b.process = Some(crate::config::ProcessConfig {
+            command: "/opt/llama-server".into(),
+            args: vec!["--api-key".into(), "TOP-SECRET".into()],
+            env: [("HF_TOKEN".to_string(), "hf-topsecret".to_string())].into(),
+            cwd: None,
+            autostart: false,
+            stop_timeout: Duration::from_secs(10),
+            drain_timeout: Duration::from_secs(60),
+            on_stop: crate::config::StopPolicy::Drain,
+            restart_on_crash: true,
+        });
+        let base = spawn_gateway(config_with(
+            vec![b],
+            vec![ProfileConfig {
+                id: "p1".into(),
+                display_name: "p1".into(),
+                strategy: Strategy::Quality,
+                targets: vec!["b1".into()],
+                max_rank: None,
+                wait_for_better_model_ms: 0,
+                queue_priority: 0,
+            }],
+            None,
+        ))
+        .await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{base}/admin/config"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = resp.text().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["backends"][0]["process"]["command"], "/opt/llama-server");
+        assert_eq!(v["backends"][0]["process"]["on_stop"], "drain");
+        assert_eq!(v["backends"][0]["process"]["autostart"], false);
+        assert_eq!(v["fullscreen"]["enabled"], false);
+        // Secrets never render: not the arg value, not the env value.
+        assert!(!raw.contains("TOP-SECRET"), "arg secret leaked into dump");
+        assert!(!raw.contains("hf-topsecret"), "env secret leaked into dump");
+
+        // No manager attached => empty process array (not null, not missing).
+        let resp = client
+            .get(format!("{base}/admin/status"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["process"], serde_json::json!([]));
+    }
+
+    /// ADR-028: with a manager attached, /admin/status reports every
+    /// managed backend's lifecycle state (stopped here: nothing autostart).
+    #[tokio::test]
+    async fn admin_status_reports_managed_process_state() {
+        let mut b = backend_cfg("b1", "http://127.0.0.1:9".into(), 1, 1);
+        b.process = Some(crate::config::ProcessConfig {
+            command: "sleep".into(),
+            args: vec!["30".into()],
+            env: [].into(),
+            cwd: None,
+            autostart: false,
+            stop_timeout: Duration::from_secs(10),
+            drain_timeout: Duration::from_secs(60),
+            on_stop: crate::config::StopPolicy::Redirect,
+            restart_on_crash: false,
+        });
+        let base = spawn_gateway_managed(config_with(
+            vec![b],
+            vec![ProfileConfig {
+                id: "p1".into(),
+                display_name: "p1".into(),
+                strategy: Strategy::Quality,
+                targets: vec!["b1".into()],
+                max_rank: None,
+                wait_for_better_model_ms: 0,
+                queue_priority: 0,
+            }],
+            None,
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{base}/admin/status"))
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["process"][0]["backend"], "b1");
+        assert_eq!(v["process"][0]["state"]["state"], "stopped");
+        assert_eq!(v["process"][0]["on_stop"], "redirect");
+        assert_eq!(v["process"][0]["pid"], serde_json::Value::Null);
     }
 
     #[tokio::test]

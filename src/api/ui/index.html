@@ -48,6 +48,11 @@
   .badge.failed { color: var(--red); border-color: var(--red); }
   .badge.cancelled, .badge.timed_out { color: var(--yellow); border-color: var(--yellow); }
   .badge.auto { color: var(--blue); border-color: var(--blue); }
+  /* ADR-028: managed-process state badges. */
+  .badge.proc-running { color: var(--green); border-color: var(--green); }
+  .badge.proc-starting, .badge.proc-stopping { color: var(--blue); border-color: var(--blue); }
+  .badge.proc-stopped { color: var(--muted); border-color: var(--gray); }
+  .badge.proc-failed { color: var(--red); border-color: var(--red); }
   h2 { font-size: 14px; margin: 18px 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -123,6 +128,9 @@
     </div>
     <h2>Nodes</h2>
     <div id="ov-nodes" class="grid"></div>
+    <!-- ADR-028: managed child processes; hidden when no backend has a `process` block. -->
+    <h2 id="ov-processes-title" style="display:none">Processes</h2>
+    <div id="ov-processes" style="display:none"></div>
     <h2>Active requests</h2>
     <div id="ov-active"></div>
     <h2>Queue</h2>
@@ -329,6 +337,20 @@ function activeTable(rows) {
       <td>${esc(a.profile)}</td><td class="mono">${esc(a.session_label || "—")}</td>
       <td>${fmtMs(a.running_ms)}</td><td>${a.stream ? "yes" : "no"}</td></tr>`).join("")}</table>`;
 }
+// ADR-028: managed-process table (only rendered when at least one backend
+// declares a `process` block; the section stays hidden otherwise).
+function procTable(rows) {
+  return `<table><tr><th>Backend</th><th>Process</th><th>PID</th><th>On stop</th><th>Autostart</th></tr>
+    ${rows.map((p) => {
+      const st = (p.state && p.state.state) || "stopped";
+      const reason = p.state && p.state.reason ? ` title="${esc(p.state.reason)}"` : "";
+      return `<tr><td class="mono">${esc(p.backend)}</td>
+        <td><span class="badge proc-${esc(st)}"${reason}>${esc(st)}</span></td>
+        <td class="mono">${p.pid != null ? p.pid : "&mdash;"}</td>
+        <td>${esc(p.on_stop)}</td>
+        <td>${p.autostart ? "yes" : "no"}</td></tr>`;
+    }).join("")}</table>`;
+}
 function renderActive() {
   const rows = (statusData && statusData.active_requests) || [];
   $("active-table").innerHTML = activeTable(rows);
@@ -506,6 +528,10 @@ function render() {
   } else { banner.style.display = "none"; }
 
   renderNodes($("ov-nodes"), false);
+  const procs = (s.process) || [];
+  $("ov-processes-title").style.display = procs.length ? "" : "none";
+  $("ov-processes").style.display = procs.length ? "" : "none";
+  if (procs.length) $("ov-processes").innerHTML = procTable(procs);
   $("ov-active").innerHTML = activeTable(((s.active_requests) || []).slice(0, 5));
   $("ov-queue").innerHTML = queueTable(((s.queue) || []).slice(0, 5));
   renderNodes($("nodes-table"), true);

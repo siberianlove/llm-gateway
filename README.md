@@ -141,7 +141,11 @@ session_header:    # optional explicit session header name
 backends:          # llama-server nodes (id, endpoint, model, quant, rank, capacity, optional auth)
 profiles:          # routing profiles (quality/balanced/throughput) + strategy
 aliases:           # optional bare-name -> profile mapping
+fullscreen:        # optional: pause/resume managed processes on fullscreen apps (ADR-028)
 ```
+
+Backends may also carry a `process` block that makes the gateway own the
+inference server's lifecycle (ADR-028, see below).
 
 Key defaults (overridable):
 
@@ -160,6 +164,12 @@ Key defaults (overridable):
 | `backends[].health.failure_threshold` | `3` | consecutive failures → unavailable |
 | `backends[].health.recovery_threshold` | `1` | consecutive successes → healthy |
 | `profiles[].wait_for_better_model_ms` | `60000` | quality wait budget before fallback |
+| `fullscreen.enabled` | `false` | fullscreen pause/resume of managed processes (ADR-028) |
+| `fullscreen.poll_interval_ms` | `500` | detection cadence (floor 100) |
+| `fullscreen.stable_secs` | `3` | debounce for both pause and resume |
+| `backends[].process.on_stop` | `drain` | fate of unfinished requests when stopping (ADR-028) |
+| `backends[].process.stop_timeout_secs` | `10` | SIGTERM -> SIGKILL escalation window (unix) |
+| `backends[].process.drain_timeout_secs` | `60` | max wait for in-flight requests (`drain` policy) |
 
 ### Backend authentication
 
@@ -190,6 +200,94 @@ Recommended: keep the secret in the environment, not in YAML.
 export SECURE_NODE_AUTH='***'
 ./target/release/llm-gateway -c gateway.yaml
 ```
+
+### Managed local processes (ADR-028)
+
+A backend can declare a `process` block, and then the gateway starts, stops
+and restarts the inference server itself (`llama-server`, Strata, omlx, or
+anything else that speaks an OpenAI-compatible API). This replaces external
+wrapper scripts (llama-swap + a fullscreen killer) for the local case. The
+command can be written two mutually exclusive ways: a verbatim `command` +
+`args` argv list, or the llama-swap-compatible `cmd` string.
+
+```yaml
+backends:
+  - id: local-qwen
+    endpoint: "http://127.0.0.1:8081"
+    health:
+      path: "/health"          # readiness = your server's health endpoint
+    process:
+      command: "llama-server"  # passed verbatim, no expansion
+      args: ["-m", "models/qwen4.gguf", "--port", "8081", "-c", "16384"]
+      env:                     # values may be secrets; never rendered anywhere
+        HF_TOKEN: "***"
+      autostart: true          # start with the gateway
+      on_stop: drain           # drain | redirect | drop (see below)
+      drain_timeout_secs: 60   # max wait for in-flight requests (drain)
+      stop_timeout_secs: 10    # SIGTERM -> SIGKILL escalation (unix)
+      restart_on_crash: true   # restart crashes (with a fast-exit guard)
+
+fullscreen:
+  enabled: true
+  poll_interval_ms: 500
+  stable_secs: 3               # pause AND resume debounce
+  exclude_processes: ["explorer", "chrome", "vlc"]   # never count as a game
+```
+
+The llama-swap-compatible `cmd` form writes the whole command line as one
+string (YAML block scalars like `cmd: |` work):
+
+```yaml
+    process:
+      cmd: |
+        "/opt/llama.cpp/llama-server" --port ${PORT}
+        -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS
+        --lookup-cache-dynamic "$HOME/Library/Application Support/LLM/ngram.bin"
+      env:                 # ${PORT} is NOT auto-assigned (unlike llama-swap):
+        PORT: "8081"       # the backend endpoint is explicit config, so a
+                           # referenced variable must be defined here (or in
+                           # the gateway environment) or startup fails.
+```
+
+`cmd` is split into argv by a quote-aware tokenizer, **not a shell**:
+whitespace separates words, `'...'` is literal, `"..."` expands `$VAR` /
+`${VAR}` (block `env` first, then the gateway environment), unix `\` escapes
+the next character. Shell metacharacters (`;`, `|`, `&&`, `$()`, `>`) are
+ordinary characters and never execute anything. Expanded text is never
+re-split, so a quoted value with spaces stays one argument. An undefined
+variable fails `--check-config`/startup naming the variable (never its
+value). `command` + `args` and `cmd` are mutually exclusive; `cmd` is
+treated like `command` + `args` for secrecy (never rendered). Note that
+expanded values end up in the child's argv, which local users can see via
+`ps` - keep real secrets in the `env:` block (inherited environment) or in
+the gateway environment instead.
+
+- **`on_stop` - the fate of unfinished requests when a stop is triggered**
+  (fullscreen pause, shutdown):
+  - `drain` (default): in-flight requests run to completion (bounded by
+    `drain_timeout_secs`); queued requests keep waiting and reroute to
+    another eligible backend when one appears.
+  - `redirect`: like `drain`, but queued requests of a profile with **no**
+    other eligible backend fail fast with 503 instead of waiting.
+  - `drop`: every queued request for that backend fails immediately with
+    503 `backend_suspended` + `Retry-After`; the stop is immediate.
+  Requests already streaming are never moved once bytes are committed
+  (single-retry policy, ADR-009).
+- **Suspended ≠ down.** A suspended backend is never dispatched to; while
+  *every* target of a profile is suspended, new requests fast-fail with 503
+  `backend_suspended` + `Retry-After: 30`.
+- **Platform detection:** Windows (EnumWindows + monitor geometry) and
+  macOS (CoreGraphics) natively; Linux via X11 behind the `fullscreen-x11`
+  build feature (best-effort; Wayland is not covered).
+- **Graceful stops:** on unix the child runs in its own process group and
+  receives SIGTERM (SIGKILL after `stop_timeout_secs`); on Windows the
+  child is killed immediately. On gateway shutdown managed processes are
+  stopped (with their `on_stop` policy) before the server finishes draining.
+- **Secrets:** `env` values and `args` are never logged, never rendered by
+  `/admin/config`, and not shown on the dashboard (the command path is).
+- **Containers:** the ADR-027 image has no shell or inference binaries -
+  `process` blocks are for bare-metal/VM hosts; inside a container keep
+  backends external.
 
 ### Quality ranking is user-controlled
 
@@ -229,6 +327,12 @@ serialization.
   general retry policy.
 - **Supported surface.** Only the OpenAI-compatible endpoints listed above are
   implemented. Other `/v1/*` paths return a `501` stub.
+- **Managed processes (ADR-028).** Windows stops are immediate kills (no
+  graceful console termination exists there); Linux fullscreen detection is
+  X11-only and best-effort (Wayland sessions get none - the `fullscreen-x11`
+  feature must also be enabled at build time); the self-update handoff
+  (ADR-026) kills managed children without drain; the container image ships
+  no inference binaries, so `process` blocks do not apply there.
 
 ## CI
 

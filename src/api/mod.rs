@@ -53,6 +53,9 @@ pub struct AppState {
     /// Gateway shutdown token: cancelled on ctrl-c/SIGTERM, and by the
     /// update-install action (ADR-026) to drain and exit.
     pub shutdown: CancellationToken,
+    /// ADR-028: managed process lifecycle. `None` when no backend
+    /// declares a `process` block (the common case: external servers).
+    pub process: Option<Arc<crate::process::ProcessManager>>,
     next_request_id: AtomicU64,
 }
 
@@ -72,8 +75,16 @@ impl AppState {
             started_at: Instant::now(),
             update,
             shutdown,
+            process: None,
             next_request_id: AtomicU64::new(1),
         }
+    }
+
+    /// Attach the ADR-028 process manager (main.rs wiring only; tests
+    /// and external-server setups keep `None`).
+    pub fn with_process(mut self, process: Arc<crate::process::ProcessManager>) -> Self {
+        self.process = Some(process);
+        self
     }
 
     /// Monotonic request IDs for the gateway lifetime (restart resets them;

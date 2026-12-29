@@ -371,6 +371,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 

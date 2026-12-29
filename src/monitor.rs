@@ -89,6 +89,12 @@ pub struct NodeState {
     /// empty = no data). Only meaningful for `max_parallel: auto` backends.
     pub last_valid_total: Option<usize>,
     pub metrics: BTreeMap<String, f64>,
+    /// ADR-028: the backend's process is being stopped or is stopped by
+    /// operator intent (fullscreen trigger, shutdown). A suspended backend
+    /// is never dispatched to, regardless of health; the monitor keeps
+    /// probing it (the process may still be draining), and probes never
+    /// clear this flag — only the process manager does.
+    pub suspended: bool,
 }
 
 /// Per-address health (ADR-023). One entry per configured address, kept in
@@ -132,12 +138,15 @@ impl NodeState {
             slots: None,
             last_valid_total: None,
             metrics: BTreeMap::new(),
+            suspended: false,
         }
     }
 
     /// Whether the scheduler may consider this node for dispatch right now.
+    /// ADR-028: a suspended backend (process being stopped/stopped by
+    /// operator intent) is never dispatchable, even while healthy.
     pub fn dispatchable(&self) -> bool {
-        self.health == NodeHealth::Healthy
+        self.health == NodeHealth::Healthy && !self.suspended
     }
 
     /// Last observed `/slots` total (array length), or `None` when no valid
@@ -206,6 +215,46 @@ impl NodeStates {
         let mut guard = self.inner.lock().await;
         if let Some(state) = guard.get_mut(id) {
             state.set_slots(observation);
+        }
+    }
+
+    /// ADR-028: suspend or resume a backend for dispatch. Suspension is
+    /// operator intent (process being stopped/stopped by a fullscreen
+    /// trigger) and is orthogonal to probe health: the monitor keeps
+    /// probing and updating health, but a suspended backend is never
+    /// dispatchable. Only the process manager flips this flag; probes
+    /// never clear it.
+    pub async fn set_suspended(&self, id: &str, suspended: bool) {
+        let mut guard = self.inner.lock().await;
+        if let Some(state) = guard.get_mut(id) {
+            state.suspended = suspended;
+        }
+    }
+
+    /// ADR-028: whether a backend is currently suspended.
+    pub async fn is_suspended(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .get(id)
+            .map(|s| s.suspended)
+            .unwrap_or(false)
+    }
+
+    /// ADR-028: reset the probe backoff counters for a backend so the next
+    /// probe cycle runs at the base interval instead of the failure
+    /// backoff. Called when a managed process is (re)started: the backend
+    /// was "unavailable" only because its process was deliberately down,
+    /// and rediscovery should not wait out a 30s backoff.
+    pub async fn reset_backoff(&self, id: &str) {
+        let mut guard = self.inner.lock().await;
+        if let Some(state) = guard.get_mut(id) {
+            state.consecutive_failures = 0;
+            state.consecutive_successes = 0;
+            for ep in state.endpoints.iter_mut() {
+                ep.consecutive_failures = 0;
+                ep.consecutive_successes = 0;
+            }
         }
     }
 
@@ -708,6 +757,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 
@@ -723,6 +773,33 @@ mod tests {
         let s = states.get("n1").await.unwrap();
         assert_eq!(s.health, NodeHealth::Healthy);
         assert!(s.probe_latency.is_some());
+    }
+
+    /// ADR-028: suspension blocks dispatch independently of probe health,
+    /// and neither probes nor health updates clear the flag.
+    #[tokio::test]
+    async fn suspended_flag_blocks_dispatch_and_survives_health_updates() {
+        let states = NodeStates::new(&["n1".to_string()]);
+        states.force_health("n1", NodeHealth::Healthy).await;
+        assert!(states.get("n1").await.unwrap().dispatchable());
+
+        states.set_suspended("n1", true).await;
+        assert!(states.is_suspended("n1").await);
+        let s = states.get("n1").await.unwrap();
+        assert_eq!(s.health, NodeHealth::Healthy, "health must be untouched");
+        assert!(!s.dispatchable(), "suspended backend must not dispatch");
+
+        // Health transitions (recovery, forced updates) never clear the
+        // suspension — only the process manager resumes a backend.
+        states.force_health("n1", NodeHealth::Unavailable).await;
+        states.force_health("n1", NodeHealth::Healthy).await;
+        assert!(states.is_suspended("n1").await);
+        assert!(!states.get("n1").await.unwrap().dispatchable());
+
+        // Resuming restores dispatchability.
+        states.set_suspended("n1", false).await;
+        assert!(!states.is_suspended("n1").await);
+        assert!(states.get("n1").await.unwrap().dispatchable());
     }
 
     /// ADR-019: health probes send the configured Authorization header;

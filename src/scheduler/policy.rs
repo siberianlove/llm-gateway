@@ -432,6 +432,7 @@ mod tests {
             check_slots_before_dispatch: false,
             probe_slots_interval: true,
             multimodal: None,
+            process: None,
         }
     }
 
@@ -460,6 +461,7 @@ mod tests {
             slots: None,
             last_valid_total: None,
             metrics: BTreeMap::new(),
+            suspended: false,
         }
     }
 

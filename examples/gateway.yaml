@@ -58,6 +58,27 @@ backends:
       path: "/health"
       probe_interval_secs: 10
       probe_timeout_secs: 5
+    # ADR-028 (opt-in): the gateway owns this backend's lifecycle and can
+    # stop it when a fullscreen app takes over (see the `fullscreen`
+    # section below). Uncomment on a machine that runs the server itself -
+    # NOT inside the container image (no inference binaries there).
+    # process:
+    #   # Two mutually exclusive command forms:
+    #   command: "llama-server"     # argv list - verbatim, no expansion
+    #   args: ["-m", "models/model.gguf", "--port", "8080", "-c", "16384"]
+    #   # ...or the llama-swap-style string form (NOT a shell: quotes and
+    #   # $VAR/${VAR} expansion only; metacharacters never execute):
+    #   cmd: |
+    #     "llama-server" --port ${PORT} -m models/model.gguf -c 16384
+    #   # ${PORT} is not auto-assigned - define it (env block or gateway env):
+    #   env:                        # also expands $VAR in cmd; values may be
+    #     PORT: "8080"              # secrets and are never rendered
+    #     HF_TOKEN: "***"
+    #   autostart: true
+    #   on_stop: drain              # drain | redirect | drop
+    #   drain_timeout_secs: 60      # max wait for in-flight requests
+    #   stop_timeout_secs: 10       # SIGTERM -> SIGKILL escalation (unix)
+    #   restart_on_crash: true
       failure_threshold: 3
       recovery_threshold: 1
     # Optional observations (absence never marks a node offline):
@@ -136,6 +157,25 @@ profiles:
     targets: [pc1, pc2, pc3]
     max_rank: 2
     queue_priority: 0
+
+# ADR-028 (opt-in): pause managed processes (`process` blocks) while a
+# fullscreen app holds the screen; restore it afterwards. Both transitions
+# are debounced by `stable_secs`. Windows + macOS native; Linux needs an
+# X11 session and a binary built with `--features fullscreen-x11`
+# (best-effort; Wayland is not covered).
+fullscreen:
+  enabled: false
+  poll_interval_ms: 500         # detection cadence (floor 100)
+  stable_secs: 3                # pause AND resume debounce
+  # Processes that never count as "fullscreen apps" (matching ignores
+  # case, spaces, - and _: "Google Chrome" matches google-chrome).
+  exclude_processes:
+    - explorer
+    - chrome
+    - msedge
+    - firefox
+    - vlc
+    - mpv
 
 # Optional unsuffixed alias -> default profile.
 aliases:
