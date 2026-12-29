@@ -1339,3 +1339,15 @@ provenance); extracted macos-aarch64 archive -> `llm-gateway 0.3.4`.
 **Verification:** 4 new tests (config::tests::process_cmd_form_tokenizes_and_expands - mirrors the user's actual llama-swap config; process_cmd_undefined_variable_rejected_by_name_only; process_cmd_forms_are_mutually_exclusive - command+cmd / neither / cmd+args; split_cmdline_rules - quotes, expansion, metacharacter literalness, unterminated quotes/braces, unix backslash). Full suite **218 passed**; fmt/clippy clean. The user's real cmd string validated via `--check-config` on a scratch stand (with `env: PORT` defined).
 
 **Next action:** unchanged - commit Session 31 (now including the cmd form) on main, CI green required.
+
+### Session 31 (follow-up 2) - first v0.3.6 CI/release failures fixed (2026-12-30)
+
+The first v0.3.6 tag push failed on three fronts, all in platform paths a macOS host cannot compile:
+
+1. **Windows (release LNK2019 + CI clippy):** `#[link(name = ...)]` sat on individual functions inside the `extern "C"` block - the linker ignores that placement (and it lints as unused-attributes under `-D warnings`), leaving user32 symbols unresolved on MSVC. Split into `#[link(name = "user32")]` and `#[link(name = "kernel32")]` blocks with the attribute on the block. Added `#[allow(clippy::upper_case_acronyms)]` on the win32 platform module (SDK names RECT/HWND/... stay canonical); gated the unix-only test imports and the non-unix-unused `pid`/`cfg` args of `terminate()` in process.rs.
+2. **Linux X11 (feature-gated, only compiled with `--all-features`):** `Mutex<Option<*mut c_void>>` is not Send/Sync, so the `FullscreenDetector: Send + Sync` bound failed (E0277), and `XOpenDisplay` returns a raw pointer assigned into an `Option` field (E0308). Introduced a `DisplayPtr` newtype with a documented `unsafe impl Send` (the pointer is only dereferenced under the detector's mutex) and normalize null to `None` at store time.
+3. **Docker manifest job:** `needs.build.outputs.digest` does NOT aggregate matrix job outputs - it yields one leg's value, not an array (the jq parse error + "got 0 digests"). Replaced with the canonical pattern: each build leg exports its digest as an artifact file, the merge job downloads all of them (`merge-multiple: true`) and runs `docker buildx imagetools create` over the digest refs. The job had never actually run before (main-branch builds skip it), so the bug only surfaced on the first tag.
+
+**Verification:** macOS fmt/clippy/test green (218). Cross-verified locally with mingw-w64: `cargo clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings` clean and a full `cargo build --target x86_64-pc-windows-gnu` links successfully - confirming the `#[link]` fix resolves the user32/kernel32 symbols. Linux X11 could not be cross-checked locally (zig cc chokes on aws-lc-sys asm/cmake); CI is the verifier there.
+
+**Next action:** re-tag v0.3.6 on the fixed HEAD, watch Release/CI/Docker, then verify assets + GHCR visibility.

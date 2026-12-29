@@ -506,6 +506,8 @@ mod platform {
 }
 
 #[cfg(windows)]
+// Windows SDK type names keep their canonical spelling (RECT, HWND, ...).
+#[allow(clippy::upper_case_acronyms)]
 mod platform {
     use super::{FullscreenApp, FullscreenDetector, is_excluded};
     use std::ffi::c_void;
@@ -537,8 +539,11 @@ mod platform {
     /// Window-vs-monitor tolerance in pixels (reference script: 2).
     const TOL: i32 = 2;
 
+    // Library directives belong on the extern BLOCK: a per-function
+    // `#[link]` is ignored by the linker (and lints as an error under
+    // `-D warnings`), which left the user32 symbols unresolved on MSVC.
+    #[link(name = "user32")]
     unsafe extern "C" {
-        #[link(name = "user32")]
         fn EnumWindows(
             proc: Option<unsafe extern "C" fn(HWND, isize) -> i32>,
             lparam: isize,
@@ -550,7 +555,10 @@ mod platform {
         fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
         fn GetMonitorInfoA(monitor: HMONITOR, info: *mut MONITORINFO) -> i32;
         fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
-        #[link(name = "kernel32")]
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "C" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
         fn QueryFullProcessImageNameW(
             proc: HANDLE,
@@ -691,6 +699,18 @@ mod platform {
     type Window = u64;
     type Atom = u64;
 
+    /// Raw Xlib connection handle. Xlib connections are not thread-safe,
+    /// but the Detector only dereferences this pointer while holding its
+    /// own mutex. A raw pointer is not `Send`, so wrapping it in a newtype
+    /// with a sound `Send` impl is what makes `Mutex<Option<DisplayPtr>>`
+    /// `Sync` and satisfies the `FullscreenDetector: Send + Sync` bound.
+    struct DisplayPtr(*mut c_void);
+
+    // SAFETY: the pointer is only dereferenced under the Detector's mutex;
+    // moving the wrapper across threads moves ownership of the mutex-guarded
+    // handle, and two threads can never touch the connection at once.
+    unsafe impl Send for DisplayPtr {}
+
     const ANY_PROPERTY: Atom = 0;
 
     #[link(name = "X11")]
@@ -720,7 +740,7 @@ mod platform {
     pub struct Detector {
         excludes: Vec<String>,
         /// Cached connection; reopened lazily if the X server restarted.
-        display: Mutex<Option<Display>>,
+        display: Mutex<Option<DisplayPtr>>,
         supported: bool,
     }
 
@@ -835,10 +855,17 @@ mod platform {
             // display pointer; property buffers are freed on every path.
             let mut guard = self.display.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                *guard = unsafe { XOpenDisplay(std::ptr::null()) };
+                // SAFETY: XOpenDisplay(NULL) reads the environment and
+                // returns null on failure; nothing else is in play here.
+                let ptr = unsafe { XOpenDisplay(std::ptr::null()) };
+                *guard = if ptr.is_null() {
+                    None
+                } else {
+                    Some(DisplayPtr(ptr))
+                };
             }
             let dpy = match *guard {
-                Some(dpy) if !dpy.is_null() => dpy,
+                Some(DisplayPtr(dpy)) if !dpy.is_null() => dpy,
                 _ => return None,
             };
 

@@ -648,6 +648,9 @@ async fn run_child(shared: &Arc<Shared>, id: &str, cfg: &ProcessConfig) -> Child
 
 /// Terminate the child: SIGTERM to its process group on unix with SIGKILL
 /// escalation after `stop_timeout`; immediate kill elsewhere.
+// On non-unix the pid/policy arguments are unused (no process groups, no
+// signal escalation) - the allow keeps both call sites symmetric.
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn terminate(child: &mut Child, pid: Option<u32>, cfg: &ProcessConfig) {
     #[cfg(unix)]
     {
@@ -742,7 +745,10 @@ mod tests {
     use super::*;
     use crate::config::RawConfig;
     use crate::scheduler;
+    // Only the unix-gated drain test below uses these.
+    #[cfg(unix)]
     use crate::types::{QueuedRequest, SubmitEvent};
+    #[cfg(unix)]
     use std::sync::Arc as StdArc;
 
     /// Build a manager + scheduler + states from a YAML config string.
